@@ -1,0 +1,219 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>EarthScope</Source>
+  <Sender>EarthScope</Sender>
+  <Module>EarthScope WEB SERVICE: fdsnws-station | version: 1.1.61</Module>
+  <ModuleURI>https://service.earthscope.org/fdsnws/station/1/query?starttime=2011-03-11T05%3A46%3A24.000000&amp;endtime=2011-03-28T05%3A46%3A24.000000&amp;network=II&amp;station=JTS&amp;location=00&amp;channel=LHZ&amp;level=response</ModuleURI>
+  <Created>2026-11-30T19:28:24.046000Z</Created>
+  <Network code="II" startDate="1986-01-01T00:00:00.000000Z">
+    <Description>Global Seismograph Network - II (GSN/II)</Description>
+    <Identifier type="DOI">10.7914/SN/II</Identifier>
+    <TotalNumberStations>59</TotalNumberStations>
+    <SelectedNumberStations>1</SelectedNumberStations>
+    <Station code="JTS" startDate="1995-04-23T00:00:00.000000Z">
+      <Latitude unit="DEGREES">10.2908</Latitude>
+      <Longitude unit="DEGREES">-84.9525</Longitude>
+      <Elevation>340.0</Elevation>
+      <Site>
+        <Name>Las Juntas de Abangares, Costa Rica</Name>
+      </Site>
+      <CreationDate>1995-04-23T00:00:00.000000Z</CreationDate>
+      <TotalNumberChannels>539</TotalNumberChannels>
+      <SelectedNumberChannels>1</SelectedNumberChannels>
+      <Channel code="LHZ" startDate="2010-08-19T17:00:00.000000Z" endDate="2011-08-27T23:59:59.000000Z" locationCode="00">
+        <Latitude unit="DEGREES">10.2908</Latitude>
+        <Longitude unit="DEGREES">-84.9525</Longitude>
+        <Elevation>340.0</Elevation>
+        <Depth>0.0</Depth>
+        <Azimuth unit="DEGREES">0.0</Azimuth>
+        <Dip unit="DEGREES">-90.0</Dip>
+        <Type>CONTINUOUS</Type>
+        <Type>GEOPHYSICAL</Type>
+        <SampleRate unit="SAMPLES/S">1.0</SampleRate>
+        <ClockDrift unit="SECONDS/SAMPLE">5e-05</ClockDrift>
+        <CalibrationUnits>
+          <Name>V</Name>
+          <Description>Volts</Description>
+        </CalibrationUnits>
+        <Sensor>
+          <Description>Streckeisen STS-1 Seismometer with Metrozet E300</Description>
+        </Sensor>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>5310160000.0</Value>
+            <Frequency>0.05</Frequency>
+            <InputUnits>
+              <Name>m/s</Name>
+              <Description>Velocity in Meters Per Second</Description>
+            </InputUnits>
+            <OutputUnits>
+              <Name>counts</Name>
+              <Description>Digital Counts</Description>
+            </OutputUnits>
+          </InstrumentSensitivity>
+          <Stage number="1">
+            <PolesZeros>
+              <InputUnits>
+                <Name>m/s</Name>
+                <Description>Velocity in Meters Per Second</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>V</Name>
+                <Description>Volts</Description>
+              </OutputUnits>
+              <PzTransferFunctionType>LAPLACE (HERTZ)</PzTransferFunctionType>
+              <NormalizationFactor>11.0782</NormalizationFactor>
+              <NormalizationFrequency unit="HERTZ">0.05</NormalizationFrequency>
+              <Zero number="0">
+                <Real minusError="0.0" plusError="0.0">0.0</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.0</Imaginary>
+              </Zero>
+              <Zero number="1">
+                <Real minusError="0.0" plusError="0.0">0.0</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.0</Imaginary>
+              </Zero>
+              <Zero number="2">
+                <Real minusError="0.0" plusError="0.0">-12.5</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.0</Imaginary>
+              </Zero>
+              <Zero number="3">
+                <Real minusError="0.0" plusError="0.0">-0.0242718</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.0</Imaginary>
+              </Zero>
+              <Zero number="4">
+                <Real minusError="0.0" plusError="0.0">-0.0242718</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.0</Imaginary>
+              </Zero>
+              <Pole number="0">
+                <Real minusError="0.0" plusError="0.0">-0.00199588</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.00182496</Imaginary>
+              </Pole>
+              <Pole number="1">
+                <Real minusError="0.0" plusError="0.0">-0.00199588</Real>
+                <Imaginary minusError="0.0" plusError="0.0">-0.00182496</Imaginary>
+              </Pole>
+              <Pole number="2">
+                <Real minusError="0.0" plusError="0.0">-0.0239806</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.00474254</Imaginary>
+              </Pole>
+              <Pole number="3">
+                <Real minusError="0.0" plusError="0.0">-0.0239806</Real>
+                <Imaginary minusError="0.0" plusError="0.0">-0.00474254</Imaginary>
+              </Pole>
+              <Pole number="4">
+                <Real minusError="0.0" plusError="0.0">-7.3875</Real>
+                <Imaginary minusError="0.0" plusError="0.0">9.22698</Imaginary>
+              </Pole>
+              <Pole number="5">
+                <Real minusError="0.0" plusError="0.0">-7.3875</Real>
+                <Imaginary minusError="0.0" plusError="0.0">-9.22698</Imaginary>
+              </Pole>
+            </PolesZeros>
+            <StageGain>
+              <Value>3391.11</Value>
+              <Frequency>0.05</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="2">
+            <PolesZeros>
+              <InputUnits>
+                <Name>V</Name>
+                <Description>Volts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>V</Name>
+                <Description>Volts</Description>
+              </OutputUnits>
+              <PzTransferFunctionType>LAPLACE (HERTZ)</PzTransferFunctionType>
+              <NormalizationFactor>1.0</NormalizationFactor>
+              <NormalizationFrequency unit="HERTZ">0.05</NormalizationFrequency>
+            </PolesZeros>
+            <StageGain>
+              <Value>1.0</Value>
+              <Frequency>0.05</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="3">
+            <Coefficients>
+              <InputUnits>
+                <Name>V</Name>
+                <Description>Volts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>counts</Name>
+                <Description>Digital Counts</Description>
+              </OutputUnits>
+              <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+            </Coefficients>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>0.0</Delay>
+              <Correction>0.0</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1583130.0</Value>
+              <Frequency>0.0</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="4">
+            <Coefficients>
+              <InputUnits>
+                <Name>counts</Name>
+                <Description>Digital Counts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>counts</Name>
+                <Description>Digital Counts</Description>
+              </OutputUnits>
+              <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+              <Numerator minusError="0.0" plusError="0.0">1.21993e-16</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">3.16192e-10</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-4.31465e-08</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-5.63556e-07</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.000126701</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00365814</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.000167531</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.00540451</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0127861</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0180357</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0147312</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00322694</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0385969</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0888353</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.148243</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.217766</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.809914</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.124596</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.123041</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0889975</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0485016</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0142591</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00689639</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0144434</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0124286</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.00656873</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00152204</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00314209</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">3.65627e-05</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-2.15299e-06</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-2.59783e-07</Numerator>
+            </Coefficients>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>15.93</Delay>
+              <Correction>15.93</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1.0</Value>
+              <Frequency>0.0</Frequency>
+            </StageGain>
+          </Stage>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>

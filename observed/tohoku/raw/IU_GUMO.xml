@@ -1,0 +1,231 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>EarthScope</Source>
+  <Sender>EarthScope</Sender>
+  <Module>EarthScope WEB SERVICE: fdsnws-station | version: 1.1.61</Module>
+  <ModuleURI>https://service.earthscope.org/fdsnws/station/1/query?starttime=2011-03-11T05%3A46%3A24.000000&amp;endtime=2011-03-28T05%3A46%3A24.000000&amp;network=IU&amp;station=GUMO&amp;location=00&amp;channel=LHZ&amp;level=response</ModuleURI>
+  <Created>2026-11-30T19:34:32.587200Z</Created>
+  <Network code="IU" startDate="1988-01-01T00:00:00.000000Z">
+    <Description>Global Seismograph Network (GSN - IRIS/USGS) (GSN)</Description>
+    <Identifier type="DOI">10.7914/SN/IU</Identifier>
+    <TotalNumberStations>115</TotalNumberStations>
+    <SelectedNumberStations>1</SelectedNumberStations>
+    <Station code="GUMO" startDate="1991-06-09T00:00:00.000000Z">
+      <Description>(GSN) IRIS/USGS (IU)</Description>
+      <Latitude unit="DEGREES">13.5893</Latitude>
+      <Longitude unit="DEGREES">144.8684</Longitude>
+      <Elevation>142.0</Elevation>
+      <Site>
+        <Name>Guam, Mariana Islands</Name>
+      </Site>
+      <CreationDate>1991-06-09T00:00:00.000000Z</CreationDate>
+      <TotalNumberChannels>385</TotalNumberChannels>
+      <SelectedNumberChannels>1</SelectedNumberChannels>
+      <Channel code="LHZ" startDate="2010-01-12T00:00:00.000000Z" endDate="2011-10-22T00:00:00.000000Z" locationCode="00">
+        <Comment>
+          <Value>[SENSOR::KS-54000::156], [SENSOR::EPISENSOR ES-T::3710], [LOGGER::Q330HR::3694]</Value>
+          <BeginEffectiveTime>2010-01-12T00:00:00.000000Z</BeginEffectiveTime>
+          <EndEffectiveTime>2011-10-22T00:00:00.000000Z</EndEffectiveTime>
+        </Comment>
+        <Latitude unit="DEGREES">13.5893</Latitude>
+        <Longitude unit="DEGREES">144.8684</Longitude>
+        <Elevation>33.0</Elevation>
+        <Depth>109.0</Depth>
+        <Azimuth unit="DEGREES">0.0</Azimuth>
+        <Dip unit="DEGREES">-90.0</Dip>
+        <Type>CONTINUOUS</Type>
+        <Type>GEOPHYSICAL</Type>
+        <SampleRate unit="SAMPLES/S">1.0</SampleRate>
+        <Sensor>
+          <Type>GEOTECH</Type>
+          <Description>Velocity Sensor</Description>
+          <Manufacturer>GEOTECH</Manufacturer>
+          <Model>KS-54000</Model>
+          <SerialNumber>156</SerialNumber>
+        </Sensor>
+        <DataLogger>
+          <Type>QUANTERRA</Type>
+          <Manufacturer>QUANTERRA</Manufacturer>
+          <Model>Q330HR</Model>
+          <SerialNumber>3694</SerialNumber>
+        </DataLogger>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>3234400000.0</Value>
+            <Frequency>0.02</Frequency>
+            <InputUnits>
+              <Name>m/s</Name>
+              <Description>Velocity in meters per second</Description>
+            </InputUnits>
+            <OutputUnits>
+              <Name>counts</Name>
+              <Description>Digital Count in Digital counts</Description>
+            </OutputUnits>
+          </InstrumentSensitivity>
+          <Stage number="1">
+            <PolesZeros name="ASL_KS54000-nominal">
+              <Description>calibrations</Description>
+              <InputUnits>
+                <Name>m/s</Name>
+                <Description>Velocity in meters per second</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>V</Name>
+                <Description>Voltage in Volts</Description>
+              </OutputUnits>
+              <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+              <NormalizationFactor>89485.4</NormalizationFactor>
+              <NormalizationFrequency unit="HERTZ">0.02</NormalizationFrequency>
+              <Zero number="0">
+                <Real>0.0</Real>
+                <Imaginary>0.0</Imaginary>
+              </Zero>
+              <Zero number="1">
+                <Real>0.0</Real>
+                <Imaginary>0.0</Imaginary>
+              </Zero>
+              <Pole number="0">
+                <Real>-0.0048004</Real>
+                <Imaginary>0.0</Imaginary>
+              </Pole>
+              <Pole number="1">
+                <Real>-0.0737098</Real>
+                <Imaginary>0.0</Imaginary>
+              </Pole>
+              <Pole number="2">
+                <Real>-23.873</Real>
+                <Imaginary>-27.358</Imaginary>
+              </Pole>
+              <Pole number="3">
+                <Real>-23.873</Real>
+                <Imaginary>27.358</Imaginary>
+              </Pole>
+              <Pole number="4">
+                <Real>-58.504</Real>
+                <Imaginary>0.0</Imaginary>
+              </Pole>
+            </PolesZeros>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>0.0</Delay>
+              <Correction>0.0</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1937.0</Value>
+              <Frequency>0.02</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="2">
+            <PolesZeros name="AnaPAZ_IUV_NZ0_NP0_PHd41d8cd_AN1_FN1::NRL:Gain_SG1_FN1">
+              <Description>IRIS-NRL</Description>
+              <InputUnits>
+                <Name>V</Name>
+                <Description>Voltage in Volts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>V</Name>
+                <Description>Voltage in Volts</Description>
+              </OutputUnits>
+              <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+              <NormalizationFactor>1.0</NormalizationFactor>
+              <NormalizationFrequency unit="HERTZ">0.02</NormalizationFrequency>
+            </PolesZeros>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>0.0</Delay>
+              <Correction>0.0</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1.0</Value>
+              <Frequency>1.0</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="3">
+            <Coefficients>
+              <InputUnits>
+                <Name>V</Name>
+                <Description>Voltage in Volts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>counts</Name>
+                <Description>Digital Count in Digital counts</Description>
+              </OutputUnits>
+              <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+            </Coefficients>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>0.0</Delay>
+              <Correction>0.0</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1677720.0</Value>
+              <Frequency>1.0</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="4">
+            <FIR name="Dec_IR1_OR1_NS1-DC31-1_NH7da3cf9_1">
+              <Description>IRIS-NRL</Description>
+              <InputUnits>
+                <Name>counts</Name>
+                <Description>Digital Count in Digital counts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>counts</Name>
+                <Description>Digital Count in Digital counts</Description>
+              </OutputUnits>
+              <Symmetry>NONE</Symmetry>
+              <NumeratorCoefficient i="1">7.49714e-17</NumeratorCoefficient>
+              <NumeratorCoefficient i="2">-2.89483e-12</NumeratorCoefficient>
+              <NumeratorCoefficient i="3">-1.34317e-07</NumeratorCoefficient>
+              <NumeratorCoefficient i="4">-4.46866e-06</NumeratorCoefficient>
+              <NumeratorCoefficient i="5">4.35223e-05</NumeratorCoefficient>
+              <NumeratorCoefficient i="6">0.0029715</NumeratorCoefficient>
+              <NumeratorCoefficient i="7">0.00190289</NumeratorCoefficient>
+              <NumeratorCoefficient i="8">-0.00681509</NumeratorCoefficient>
+              <NumeratorCoefficient i="9">0.0121438</NumeratorCoefficient>
+              <NumeratorCoefficient i="10">-0.0132326</NumeratorCoefficient>
+              <NumeratorCoefficient i="11">0.00458328</NumeratorCoefficient>
+              <NumeratorCoefficient i="12">0.0171621</NumeratorCoefficient>
+              <NumeratorCoefficient i="13">-0.0505713</NumeratorCoefficient>
+              <NumeratorCoefficient i="14">0.0876903</NumeratorCoefficient>
+              <NumeratorCoefficient i="15">-0.114244</NumeratorCoefficient>
+              <NumeratorCoefficient i="16">0.0987204</NumeratorCoefficient>
+              <NumeratorCoefficient i="17">0.805761</NumeratorCoefficient>
+              <NumeratorCoefficient i="18">0.24646</NumeratorCoefficient>
+              <NumeratorCoefficient i="19">-0.154031</NumeratorCoefficient>
+              <NumeratorCoefficient i="20">0.0873649</NumeratorCoefficient>
+              <NumeratorCoefficient i="21">-0.034847</NumeratorCoefficient>
+              <NumeratorCoefficient i="22">-0.000311305</NumeratorCoefficient>
+              <NumeratorCoefficient i="23">0.0169725</NumeratorCoefficient>
+              <NumeratorCoefficient i="24">-0.0188862</NumeratorCoefficient>
+              <NumeratorCoefficient i="25">0.0126865</NumeratorCoefficient>
+              <NumeratorCoefficient i="26">-0.00495478</NumeratorCoefficient>
+              <NumeratorCoefficient i="27">-0.000265618</NumeratorCoefficient>
+              <NumeratorCoefficient i="28">0.00379619</NumeratorCoefficient>
+              <NumeratorCoefficient i="29">-8.9993e-05</NumeratorCoefficient>
+              <NumeratorCoefficient i="30">-5.09801e-06</NumeratorCoefficient>
+              <NumeratorCoefficient i="31">4.54207e-08</NumeratorCoefficient>
+            </FIR>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>15.0</Delay>
+              <Correction>15.0</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1.0</Value>
+              <Frequency>0.0</Frequency>
+            </StageGain>
+          </Stage>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>

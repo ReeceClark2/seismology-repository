@@ -1,0 +1,261 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>EarthScope</Source>
+  <Sender>EarthScope</Sender>
+  <Module>EarthScope WEB SERVICE: fdsnws-station | version: 1.1.61</Module>
+  <ModuleURI>https://service.earthscope.org/fdsnws/station/1/query?starttime=2011-03-11T05%3A46%3A24.000000&amp;endtime=2011-03-28T05%3A46%3A24.000000&amp;network=G&amp;station=UNM&amp;location=00&amp;channel=LHZ&amp;level=response</ModuleURI>
+  <Created>2026-11-30T19:14:58.554900Z</Created>
+  <Network code="G" startDate="1982-01-01T00:00:00.000000Z" alternateCode="GEOSCOPE">
+    <Description>GEOSCOPE - French Global Network of Seismological Broadband Stations (GEOSCOPE)</Description>
+    <Identifier type="DOI">10.18715/GEOSCOPE.G</Identifier>
+    <TotalNumberStations>58</TotalNumberStations>
+    <SelectedNumberStations>1</SelectedNumberStations>
+    <Station code="UNM" startDate="1990-06-06T00:00:00.000000Z">
+      <Comment>
+        <Value>Occasional data loss</Value>
+        <BeginEffectiveTime>1995-01-08T23:00:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>1995-11-18T01:00:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Occasional data loss</Value>
+        <BeginEffectiveTime>1996-02-03T14:00:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>1996-11-25T00:00:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Occasional data loss</Value>
+        <BeginEffectiveTime>2004-03-19T00:00:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2004-05-26T00:00:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station has occasional gaps due to record dropouts.</Value>
+        <BeginEffectiveTime>2004-03-19T16:11:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2005-02-07T14:28:01.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station has clock problems.</Value>
+        <BeginEffectiveTime>2004-07-22T20:58:20.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2004-08-18T20:00:21.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station has clock problems.</Value>
+        <BeginEffectiveTime>2004-09-04T22:59:39.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2004-10-28T18:01:46.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Occasional data loss</Value>
+        <BeginEffectiveTime>2005-01-30T00:00:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2005-08-28T00:00:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station is down.</Value>
+        <BeginEffectiveTime>2006-05-21T15:35:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2006-12-21T02:43:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Occasional data loss due to power problems</Value>
+        <BeginEffectiveTime>2007-02-02T18:00:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2007-03-03T11:50:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station is down.</Value>
+        <BeginEffectiveTime>2009-05-31T03:00:34.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2009-06-01T16:23:34.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station is down.</Value>
+        <BeginEffectiveTime>2009-07-22T04:20:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2009-07-28T00:10:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station is down.</Value>
+        <BeginEffectiveTime>2009-09-07T07:00:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2009-09-07T20:15:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station is down.</Value>
+        <BeginEffectiveTime>2010-02-21T04:52:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2010-02-22T16:13:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station is down.</Value>
+        <BeginEffectiveTime>2011-07-14T22:05:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2011-07-15T00:30:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Station is down.</Value>
+        <BeginEffectiveTime>2012-07-13T16:20:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2012-07-14T09:40:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Comment>
+        <Value>Maintenance in progress</Value>
+        <BeginEffectiveTime>2013-02-12T00:00:00.000000Z</BeginEffectiveTime>
+        <EndEffectiveTime>2013-02-16T00:00:00.000000Z</EndEffectiveTime>
+      </Comment>
+      <Latitude unit="DEGREES">19.329662</Latitude>
+      <Longitude unit="DEGREES">-99.178065</Longitude>
+      <Elevation>2280.0</Elevation>
+      <Site>
+        <Name>Unam - Mexico, Mexico</Name>
+      </Site>
+      <CreationDate>1990-06-06T00:00:00.000000Z</CreationDate>
+      <TotalNumberChannels>44</TotalNumberChannels>
+      <SelectedNumberChannels>1</SelectedNumberChannels>
+      <Channel code="LHZ" startDate="2008-07-02T00:00:00.000000Z" endDate="2013-02-15T00:00:00.000000Z" locationCode="00">
+        <Comment>
+          <Value>This channel has low sensitivity.</Value>
+          <BeginEffectiveTime>2012-04-19T00:00:00.000000Z</BeginEffectiveTime>
+          <EndEffectiveTime>2012-07-14T09:40:00.000000Z</EndEffectiveTime>
+        </Comment>
+        <Latitude unit="DEGREES">19.329662</Latitude>
+        <Longitude unit="DEGREES">-99.178065</Longitude>
+        <Elevation>2280.0</Elevation>
+        <Depth>0.0</Depth>
+        <Azimuth unit="DEGREES">0.0</Azimuth>
+        <Dip unit="DEGREES">-90.0</Dip>
+        <Type>CONTINUOUS</Type>
+        <Type>GEOPHYSICAL</Type>
+        <SampleRate unit="SAMPLES/S">1.0</SampleRate>
+        <ClockDrift unit="SECONDS/SAMPLE">0.00019531</ClockDrift>
+        <Sensor>
+          <Description>STRECKEISEN STS1</Description>
+        </Sensor>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>4093640000.0</Value>
+            <Frequency>0.01</Frequency>
+            <InputUnits>
+              <Name>m/s</Name>
+              <Description>VELOCITY in Meters Per Second</Description>
+            </InputUnits>
+            <OutputUnits>
+              <Name>counts</Name>
+              <Description>DIGITAL UNIT in Counts</Description>
+            </OutputUnits>
+          </InstrumentSensitivity>
+          <Stage number="1">
+            <PolesZeros>
+              <InputUnits>
+                <Name>m/s</Name>
+                <Description>VELOCITY in Meters Per Second</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>V</Name>
+                <Description>Volts</Description>
+              </OutputUnits>
+              <PzTransferFunctionType>LAPLACE (HERTZ)</PzTransferFunctionType>
+              <NormalizationFactor>100.295</NormalizationFactor>
+              <NormalizationFrequency unit="HERTZ">0.01</NormalizationFrequency>
+              <Zero number="0">
+                <Real minusError="0.0" plusError="0.0">0.0</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.0</Imaginary>
+              </Zero>
+              <Zero number="1">
+                <Real minusError="0.0" plusError="0.0">0.0</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.0</Imaginary>
+              </Zero>
+              <Pole number="0">
+                <Real minusError="0.0" plusError="0.0">-0.00196389</Real>
+                <Imaginary minusError="0.0" plusError="0.0">0.00196448</Imaginary>
+              </Pole>
+              <Pole number="1">
+                <Real minusError="0.0" plusError="0.0">-0.00196389</Real>
+                <Imaginary minusError="0.0" plusError="0.0">-0.00196448</Imaginary>
+              </Pole>
+              <Pole number="2">
+                <Real minusError="0.0" plusError="0.0">-6.235</Real>
+                <Imaginary minusError="0.0" plusError="0.0">7.81823</Imaginary>
+              </Pole>
+              <Pole number="3">
+                <Real minusError="0.0" plusError="0.0">-6.235</Real>
+                <Imaginary minusError="0.0" plusError="0.0">-7.81823</Imaginary>
+              </Pole>
+            </PolesZeros>
+            <StageGain>
+              <Value>2440.0</Value>
+              <Frequency>0.01</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="2">
+            <Coefficients>
+              <InputUnits>
+                <Name>V</Name>
+                <Description>Volts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>counts</Name>
+                <Description>DIGITAL UNIT in Counts</Description>
+              </OutputUnits>
+              <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+            </Coefficients>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>0.0</Delay>
+              <Correction>0.0</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1677720.0</Value>
+              <Frequency>0.0</Frequency>
+            </StageGain>
+          </Stage>
+          <Stage number="3">
+            <Coefficients>
+              <InputUnits>
+                <Name>counts</Name>
+                <Description>DIGITAL UNIT in Counts</Description>
+              </InputUnits>
+              <OutputUnits>
+                <Name>counts</Name>
+                <Description>DIGITAL UNIT in Counts</Description>
+              </OutputUnits>
+              <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+              <Numerator minusError="0.0" plusError="0.0">-1.22004e-16</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">3.37278e-11</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-3.19094e-07</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">1.26313e-06</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-1.48491e-05</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00332199</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00108323</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.00624046</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0126566</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0157663</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00956762</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.010711</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0456425</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0897523</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.132437</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.155289</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.812371</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.185415</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.140609</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0897083</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0424397</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00714001</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0121051</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.0169307</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.0127735</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-0.00586424</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.000645177</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">0.00348713</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-8.53058e-05</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">2.29713e-06</Numerator>
+              <Numerator minusError="0.0" plusError="0.0">-2.2583e-07</Numerator>
+            </Coefficients>
+            <Decimation>
+              <InputSampleRate unit="HERTZ">1.0</InputSampleRate>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <Delay>16.0</Delay>
+              <Correction>16.0</Correction>
+            </Decimation>
+            <StageGain>
+              <Value>1.0</Value>
+              <Frequency>0.0</Frequency>
+            </StageGain>
+          </Stage>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>
