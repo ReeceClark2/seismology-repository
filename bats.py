@@ -8,6 +8,7 @@ import shutil
 import tomllib
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from typing import NamedTuple
 from datetime import datetime
 from pathlib import Path
 import traceback
@@ -54,17 +55,17 @@ class GridSearchTask:
 # Because the residual is recomputed explicitly, this biases the RSS only at second order.
 GRAM_JITTER = 1e-12
 
-# Filtering: trim each end until filter ringing is below DEFAULT_RINGING_DB (amplitude, relative
-# to the transient's peak), never less than MIN_TRIM_SECONDS and never more than the cap.
-# The cap protects the early, highest-SNR part of the record: trimming T_trim scales a mode's
-# amplitude at the new t = 0 by exp(-pi f T_trim / Q), which costs low-Q modes most.
-MIN_TRIM_SECONDS = 1 * 3600
+# Trimming: only the front of the record is dropped, by trim_seconds (config), for physical reasons
+# (the rupture, clipped or nonlinear early samples, large early aftershocks): before then the record is
+# not a sum of freely decaying modes. The filter needs no trim: its start-up and end transients are part
+# of the model (get_filter_transients), so the whole filtered record after the trim is fitted.
+DEFAULT_TRIM_SECONDS = 0.0
 
 # Downsampling: after filtering, each colony keeps every k-th sample. The filter is the anti-alias
 # filter: content above the new Nyquist f_N folds to 2 f_N - f, so the fit band [.., fit_max] only
 # receives content from f >= 2 f_N - fit_max. f_N is set so that frequency is where the zero-phase
 # gain |H|^2 has fallen to ALIAS_GAIN (amplitude, -100 dB): the wings up to fit_max are kept intact
-# and anything folded onto them is far below both the fit-edge leakage and the model-error floor.
+# and anything folded onto them is far below the fit-edge leakage.
 ALIAS_GAIN = 1e-5
 
 # A NUTS starting point exactly on a box edge maps to +-infinity in the unconstrained coordinates and
@@ -83,8 +84,6 @@ BRETTHORST_RATIO_SIGMA = 1e2
 # log P(D | s signals) (get_bretthorst_glob_ll), "bic" = the BIC. Both are computed and logged either way.
 DEFAULT_SELECTION = "bretthorst"
 SCORE_NAMES = {"bretthorst": "Bretthorst", "bic": "BIC"}
-DEFAULT_MAX_TRIM_SECONDS = 10 * 3600
-DEFAULT_RINGING_DB = -60.0
 
 # Subband filtering: Butterworth order, and the fraction of a signal's amplitude the zero-phase
 # filter must keep at the core-band edges (the filter band is widened until it does).
@@ -102,15 +101,19 @@ DEFAULT_MAX_CONDITION = 1e3
 # fraction of its amplitude. Set per side: the upper skirt falls more slowly in linear frequency.
 DEFAULT_FIT_EDGE_GAIN = 1e-3
 
-# Model error: what the model class cannot represent (leakage, filter artifacts, departures from
-# pure damped sinusoids), in dB relative to the subband's mean power. One noise model is used
-# throughout: the residual is noise plus model error of variance sigma^2_model =
-# 10^(model_error_db / 10) mean(d^2). The objective (get_log_prob: grid-free fitting, NUTS, MAP
-# refinement) adds n sigma^2_model to the RSS, the Fisher covariance uses the same variance, and the
-# BIC is the profile likelihood of that model (sigma^2 = max(RSS / N, sigma^2_model)). The fit is
-# not credited with structure below the pipeline's own error; inactive whenever the real noise is above it.
-DEFAULT_MODEL_ERROR_DB = -50.0
+# Filter transients: the transient basis keeps the directions of the raw pole exponentials whose singular
+# value is above this fraction of the largest (the rest are numerically inside the kept span).
+TRANSIENT_RANK_TOLERANCE = 1e-10
 NOVELTY_JITTER = 1e-10
+# Grid search evaluation. "blocked": the same Bretthorst log-probability on the same (f, Q) grid, with the
+# damped sums factored exactly into a matrix product (see grid_search_blocked), in one process.
+# "direct": one basis evaluation per grid point across a pool of worker processes (the original path).
+GRID_METHOD = "blocked"
+# Refinement at each checkpoint: "nuts+map" (NUTS, then MAP refinement from the best draw), "map" (MAP
+# refinement straight from the greedy positions, no sampling) or "nuts" (best NUTS draw, no MAP).
+REFINE_MODE = os.environ.get("BATS_REFINE_MODE", "nuts+map")   # --refine-mode sets BATS_REFINE_MODE, which spawned workers inherit
+if REFINE_MODE not in ("nuts+map", "map", "nuts"):
+    raise ValueError(f"REFINE_MODE must be 'nuts+map', 'map' or 'nuts', not {REFINE_MODE!r}")
 
 def get_basis(t, fs, Qs):
     """Complex basis E_j(t) = exp(z_j t), z_j = -pi f_j / Q_j + 2 pi i f_j.
@@ -180,54 +183,172 @@ def solve_amplitudes(g, b):
     g_scaled = g / jnp.outer(D, D) + GRAM_JITTER * jnp.eye(g.shape[0], dtype=g.dtype)
     return cho_solve(cho_factor(g_scaled), b / D) / D
 
-def get_projection_pieces(t, d, fs, Qs):
+class FilterTransients(NamedTuple):
+    """The zero-phase filter's start-up and end transients on one record's sample grid.
+
+    z, tau: (K_raw / 2,) complex rates and anchors of the raw transient functions exp(z (t - tau)),
+        whose real and imaginary parts are the K_raw real functions Psi (rows [Re...; Im...]).
+    basis: (n, K) orthonormal real basis Phi of their span (K <= K_raw, numerically independent).
+    raw_to_basis: (K_raw, K) map with Phi = Psi^T raw_to_basis, so inner products with Phi follow from
+        the closed-form inner products with Psi.
+    """
+    z: jax.Array
+    tau: jax.Array
+    basis: jax.Array
+    raw_to_basis: jax.Array
+
+def get_filter_transients(t, filter_min, filter_max, filter_rate, order=DEFAULT_FILTER_ORDER):
+    """Transient basis of the zero-phase Butterworth bandpass (filter_data) on the sample times t.
+
+    The filter is linear and time-invariant, and a damped exponential is its eigenfunction. On the fitted
+    window [t_0, t_end] the filtered record is therefore exactly
+      - each mode times a complex gain (absorbed by its free amplitude and phase), plus
+      - the forward pass's free response from its state at t_0: a combination of p_k^(n - n_0) for the
+        filter's poles p_k; that state carries everything before the window (the trimmed samples, the
+        modes' switch-on, the rupture), plus
+      - the backward pass's free response from its state at t_end (including sosfiltfilt's end padding):
+        a combination of p_k^(n_end - n), plus
+      - filtered noise.
+    With s_k = ln(p_k) filter_rate these are exp(s_k (t - t_0)) and exp(-s_k (t - t_end)). The poles come
+    in conjugate pairs, so the real span is Re and Im of one of each pair: 2 x (number of poles) real
+    functions (32 for order 8), for any decimation of t. Fitted with free amplitudes, they make the
+    model of the filtered data exact, with no trim needed for the filter. Each raw function has
+    magnitude 1 at its anchor and decays away from it; Phi is their orthonormalized span (SVD).
+    """
+    t = np.asarray(t, dtype=float)
+    _, poles, _ = butter(order, [filter_min, filter_max], btype="bandpass", fs=filter_rate, output="zpk")
+    rates = np.log(np.asarray(poles, dtype=complex)) * filter_rate
+    upper = rates[rates.imag > 0]
+    if 2 * len(upper) != len(rates):
+        raise ValueError(f"Filter {1000 * filter_min:.3f}-{1000 * filter_max:.3f} mHz has real poles; the transient basis expects conjugate pairs.")
+    z = np.concatenate((upper, -upper))
+    tau = np.concatenate((np.full(len(upper), t[0]), np.full(len(upper), t[-1])))
+    raw = np.exp(z[:, None] * (t[None, :] - tau[:, None]))
+    psi = np.concatenate((raw.real, raw.imag))                       # (K_raw, n)
+    u, singular_values, vt = np.linalg.svd(psi.T, full_matrices=False)
+    keep = singular_values > TRANSIENT_RANK_TOLERANCE * singular_values[0]
+    basis = u[:, keep]                                               # Phi = Psi^T V S^-1
+    raw_to_basis = vt[keep].T / singular_values[keep][None, :]
+    return FilterTransients(z=jnp.asarray(z), tau=jnp.asarray(tau), basis=jnp.asarray(basis), raw_to_basis=jnp.asarray(raw_to_basis))
+
+def get_transient_count(transients):
+    """Number of transient basis functions K (0 without transients)."""
+    return 0 if transients is None else int(transients.basis.shape[1])
+
+def get_effective_samples(t, B, transients=None):
+    """Effective number of independent samples of the band-limited record, N = 2BT, less the K
+    transient directions fitted with free amplitudes (the signals are fitted in what remains)."""
+    return int(2 * t[-1] * B) - get_transient_count(transients)
+
+def remove_transients(d, transients):
+    """d with its projection onto the transient span removed (d unchanged without transients)."""
+    if transients is None:
+        return d
+    return d - transients.basis @ (transients.basis.T @ d)
+
+def get_anchored_cross_gram(t, z1, tau1, z2, tau2, xp=jnp):
+    """Closed-form inner products between the real bases of exp(z1 (t - tau1)) and exp(z2 (t - tau2)).
+
+    Same block layout as get_cross_gram ([[cc, cs], [sc, ss]]: rows Re/Im of the first set, columns
+    Re/Im of the second). Each geometric sum is taken from the end of the record where its terms are
+    largest (the start when they decay, the end when they grow), so functions anchored at the end of a
+    long record never overflow. xp: jnp (differentiable) or np.
+    """
+    n = t.shape[0]
+    dt = t[1] - t[0]
+    t_start = t[0]
+    t_end = t[0] + (n - 1) * dt
+
+    def sums(za, ta, zb, tb):
+        u = za + zb
+        growing = xp.real(u) > 0
+        anchor = xp.where(growing, t_end, t_start)
+        log_peak = za * (anchor - ta) + zb * (anchor - tb)          # log of the largest term, no cancellation
+        q = xp.where(growing, -u, u) * dt
+        q = xp.real(q) + 1j * (xp.imag(q) - 2 * xp.pi * xp.round(xp.imag(q) / (2 * xp.pi)))
+        zero = q == 0
+        series = xp.where(zero, n, xp.expm1(n * q) / xp.where(zero, 1, xp.expm1(q)))
+        return xp.exp(log_peak) * series
+
+    za, ta = z1[:, None], tau1[:, None]
+    zb, tb = z2[None, :], tau2[None, :]
+    A = sums(za, ta, zb, tb)
+    C = sums(za, ta, xp.conj(zb), tb)
+    cc = 0.5 * xp.real(A + C)
+    cs = 0.5 * xp.imag(A - C)
+    sc = 0.5 * xp.imag(A + C)
+    ss = 0.5 * xp.real(C - A)
+    return xp.concatenate((xp.concatenate((cc, cs), axis=1), xp.concatenate((sc, ss), axis=1)), axis=0)
+
+def get_transient_overlap(t, z, transients, xp=jnp):
+    """(2 s, K) inner products G Phi of the signal basis G = [Re E; Im E], E = exp(z t), with Phi."""
+    raw = get_anchored_cross_gram(t, z, xp.zeros(z.shape[0]), xp.asarray(transients.z), xp.asarray(transients.tau), xp=xp)
+    return raw @ xp.asarray(transients.raw_to_basis)
+
+def get_projection_pieces(t, d, fs, Qs, transients=None):
     """Basis, amplitudes and explicit residual of the variable-projection fit.
 
-    Returns (z, E, c, r): E_j(t) = exp(z_j t); c_j = beta_cos,j - i beta_sin,j, so the fitted model is
-    Re(sum_j c_j E_j) = G^T beta with G = [Re(E); Im(E)]; r = d - model.
+    Returns (z, E, c, r): E_j(t) = exp(z_j t); c_j = beta_cos,j - i beta_sin,j, so the signals' part of
+    the fit is Re(sum_j c_j E_j) = G^T beta with G = [Re(E); Im(E)]; r = d - model.
+    With transients, the K transient functions Phi are fitted alongside with free amplitudes gamma:
+    the signals are fitted to the data with the transient span removed (Gram G G^T - (G Phi)(G Phi)^T,
+    right-hand side G d - (G Phi) Phi^T d), gamma = Phi^T (d - G^T beta), and r = d - G^T beta - Phi gamma.
+    G Phi is closed-form (get_transient_overlap), so the only extra O(n) work is Phi^T d and Phi gamma.
     """
     z, E = get_basis(t, fs, Qs)
     Ed = E @ d                                            # (G d) as cos.d + i sin.d, one pass
-    beta = solve_amplitudes(get_gram(t, z), jnp.concatenate((jnp.real(Ed), jnp.imag(Ed))))
+    g = get_gram(t, z)
+    h = jnp.concatenate((jnp.real(Ed), jnp.imag(Ed)))
+    if transients is not None:
+        overlap = get_transient_overlap(t, z, transients)          # G Phi, (2 s, K)
+        d_transient = transients.basis.T @ d                       # Phi^T d
+        g = g - overlap @ overlap.T
+        g = 0.5 * (g + g.T)
+        h = h - overlap @ d_transient
+    beta = solve_amplitudes(g, h)
     k = fs.shape[0]
     c = beta[:k] - 1j * beta[k:]
-    r = d - jnp.real(E.T @ c)                             # G^T beta, one pass
+    model = jnp.real(E.T @ c)                             # G^T beta, one pass
+    if transients is not None:
+        model = model + transients.basis @ (d_transient - overlap.T @ beta)
+    r = d - model
     return z, E, c, r
 
 @jax.custom_jvp
-def get_stable_rss(t, d, fs, Qs):
+def get_stable_rss(t, d, fs, Qs, transients=None):
     """Residual sum of squares computed from an explicit residual vector.
 
-    RSS = ||d - G^T beta||^2 is stationary in beta, so conditioning errors in beta only
-    enter at second order, unlike sum(d^2) - b^T g^-1 b which loses ~kappa * eps * sum(d^2).
-    Cost O(s n + s^3).
+    RSS = ||d - G^T beta (- Phi gamma)||^2 is stationary in the linear amplitudes, so conditioning errors
+    in them only enter at second order, unlike sum(d^2) - b^T g^-1 b which loses ~kappa * eps * sum(d^2).
+    Cost O(s n + s^3) (+ O(K n) with transients).
 
     Derivatives use the variable-projection identity (see get_stable_rss_jvp) instead of tracing
     autodiff through the exponentials, matrix products and Cholesky solve: about 2-4x faster
     value-plus-gradient, and second derivatives (Hessian-vector products) still work.
     """
-    return jnp.sum(get_projection_pieces(t, d, fs, Qs)[3] ** 2)
+    return jnp.sum(get_projection_pieces(t, d, fs, Qs, transients)[3] ** 2)
 
 @get_stable_rss.defjvp
 def get_stable_rss_jvp(primals, tangents):
-    """Variable projection: beta minimizes the RSS, so dRSS/dp = -2 sum_t r(t) dm/dp at fixed beta
-    (the beta dependence drops out at first order). With m = Re(sum_j c_j E_j) and dE_j/dz_j = t E_j:
+    """Variable projection: the linear amplitudes minimize the RSS, so dRSS/dp = -2 sum_t r(t) dm/dp at
+    fixed amplitudes (their dependence drops out at first order; the transient functions do not depend
+    on f or Q). With m = Re(sum_j c_j E_j) and dE_j/dz_j = t E_j:
 
         dRSS/df_j = -2 Re[c_j (dz_j/df) (E (t r))_j],   dRSS/dQ_j = -2 Re[c_j (dz_j/dQ) (E (t r))_j],
 
     with dz/df = -pi / Q + 2 pi i and dz/dQ = pi f / Q^2: one extra matrix product. Exact up to the
-    1e-12 ridge in the amplitude solve. Not differentiable in t or d (their tangents are ignored).
+    1e-12 ridge in the amplitude solve. Not differentiable in t, d or the transients (their tangents are ignored).
     """
-    t, d, fs, Qs = primals
-    _, _, dfs, dQs = tangents
-    z, E, c, r = get_projection_pieces(t, d, fs, Qs)
+    t, d, fs, Qs, transients = primals
+    _, _, dfs, dQs, _ = tangents
+    z, E, c, r = get_projection_pieces(t, d, fs, Qs, transients)
     w = c * (E @ (t * r))
     grad_fs = -2.0 * jnp.real(w * (-jnp.pi / Qs + 2j * jnp.pi))
     grad_Qs = -2.0 * jnp.real(w * (jnp.pi * fs / Qs ** 2))
     return jnp.sum(r ** 2), jnp.sum(grad_fs * dfs) + jnp.sum(grad_Qs * dQs)
 
-def get_posterior_variance(t, d, B, signals):
-    """v = RSS / (N - m - 2), the noise scale of the Bretthorst covariance (N = 2BT).
+def get_posterior_variance(t, d, B, signals, transients=None):
+    """v = RSS / (N - m - 2), the noise scale of the Bretthorst covariance (N = 2BT - K).
 
     Proportional to the in-band noise level and independent of bandwidth, so values from
     different subbands and from the full band are comparable.
@@ -235,8 +356,8 @@ def get_posterior_variance(t, d, B, signals):
     fs, Qs = unpack_signals(signals, sort=False)
     s = fs.shape[0]
     m = 2 * s
-    N = int(2 * t[-1] * B)
-    rss = jnp.sum(d ** 2) if s == 0 else get_stable_rss(t, d, fs, Qs)
+    N = get_effective_samples(t, B, transients)
+    rss = jnp.sum(remove_transients(d, transients) ** 2) if s == 0 else get_stable_rss(t, d, fs, Qs, transients)
     return float(rss / max(N - m - 2.0, 1.0))
 
 def get_subband_index(fs, band_edges):
@@ -288,7 +409,7 @@ def interleaved_indices(signal_indices):
     signal_indices = np.asarray(signal_indices, dtype=int)
     return np.stack((2 * signal_indices, 2 * signal_indices + 1), axis=-1).ravel()
 
-def prune_signals(t, d, B, signals, bounds, f_min, f_max, Q_min, Q_max, max_condition=DEFAULT_MAX_CONDITION, model_error_db=DEFAULT_MODEL_ERROR_DB, selection=DEFAULT_SELECTION):
+def prune_signals(t, d, B, signals, bounds, f_min, f_max, Q_min, Q_max, max_condition=DEFAULT_MAX_CONDITION, transients=None, selection=DEFAULT_SELECTION):
     """Backward elimination: drop the signal whose removal most improves the model-selection
     score (get_statistics' score: the global likelihood or the BIC, per selection), repeat.
 
@@ -297,7 +418,7 @@ def prune_signals(t, d, B, signals, bounds, f_min, f_max, Q_min, Q_max, max_cond
     Cost per pass O(s * n s^2): one get_statistics (QR + Fisher) per candidate removal.
     """
     def score(candidate):
-        return float(get_statistics(t, d, B, jnp.asarray(candidate), f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)[-1])
+        return float(get_statistics(t, d, B, jnp.asarray(candidate), f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)[-1])
 
     signals = np.array(signals, dtype=float).reshape(-1, 2)
     bounds = np.array(bounds, dtype=float).reshape(-1, 4)
@@ -320,29 +441,22 @@ def prune_signals(t, d, B, signals, bounds, f_min, f_max, Q_min, Q_max, max_cond
 
 # Signal Update --------------------------------------------------------------------------
 
-def get_log_prob(t, d, B, signals, model_error_db=None):
-    """Bretthorst's marginal posterior of (f, Q), optionally with a model-error variance.
+def get_log_prob(t, d, B, signals, transients=None):
+    """Bretthorst's marginal posterior of (f, Q): (m - N)/2 log(RSS / sum d_perp^2), i.e. Bretthorst's
+    [1 - m h^2 / (N d^2)]^((m - N) / 2), with the amplitudes and the noise level marginalized.
 
-    Without model error: (m - N)/2 log(RSS / sum d^2), Bretthorst's [1 - m h^2 / (N d^2)]^((m - N) / 2).
-    With model_error_db: the residual is noise plus model error, variance sigma^2 + sigma^2_model with
-    sigma^2_model = 10^(model_error_db / 10) mean(d^2), and RSS is replaced by RSS + n sigma^2_model
-    = RSS + 10^(model_error_db / 10) sum d^2. That matches the marginal over sigma in both limits:
-    (m - N)/2 log RSS when RSS >> n sigma^2_model, and -(N - m) RSS / (2 N sigma^2_model) + const
-    (no reward beyond the model error) when RSS << n sigma^2_model. The BIC's max(RSS / N, sigma^2_model)
-    is the profile likelihood of the same model, and the Fisher covariance uses the same variance.
-    d must be the colony's data (not a residual), since sigma^2_model is referenced to its power;
-    model_error_db=None gives Bretthorst's form (used by the grid search, whose ranking it leaves unchanged).
+    With transients, the K filter-transient functions are fitted alongside with free amplitudes, also
+    marginalized: d_perp is d with the transient span removed, N = 2BT - K its effective sample count,
+    and the RSS is that of the full fit (get_stable_rss). The model of the filtered data is then exact.
     """
     # Permutation-invariant, so no sorting is needed inside the objective.
     fs, Qs = unpack_signals(signals, sort=False)
     m = 2 * fs.shape[0]
-    N = int(2 * t[-1] * B)
+    N = get_effective_samples(t, B, transients)
 
-    sum_sq_data = jnp.sum(d ** 2)
-    rss = get_stable_rss(t, d, fs, Qs)
+    sum_sq_data = jnp.sum(remove_transients(d, transients) ** 2)
+    rss = get_stable_rss(t, d, fs, Qs, transients)
     rss = jnp.maximum(rss, jnp.finfo(d.dtype).eps * sum_sq_data)
-    if model_error_db is not None:
-        rss = rss + 10.0 ** (model_error_db / 10.0) * sum_sq_data
 
     return 0.5 * (m - N) * jnp.log(rss / sum_sq_data)
 
@@ -376,7 +490,7 @@ def get_novelty_function(t, existing):
 
     return novelty
 
-def grid_search(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, batch_size=512, existing=None, min_novelty=0.0, B=None):
+def grid_search(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, batch_size=512, existing=None, min_novelty=0.0, B=None, transients=None):
     f_space = jnp.linspace(f_min, f_max, f_points)
     # B is the filter bandwidth (sets N = 2BT), not the searched frequency range.
     B = f_max - f_min if B is None else B
@@ -388,7 +502,7 @@ def grid_search(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, batch_size
     signal_grid = jnp.stack([f_grid.ravel(), Q_grid.ravel()], axis=-1)
 
     evaluate_batch = jax.jit(
-        jax.vmap(lambda signal: get_log_prob(t, d, B, signal))
+        jax.vmap(lambda signal: get_log_prob(t, d, B, signal, transients))
     )
 
     novelty_function = None
@@ -419,19 +533,131 @@ def grid_search(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, batch_size
     
     return probability_surface
 
-def objective(t, d, B, f_min, f_max, Q_min, Q_max, model_error_db=None):
+def get_cross_gram_numpy(t, z1, z2):
+    """NumPy version of get_cross_gram (same geometric sums and block layout), for the grid's novelty mask."""
+    t = np.asarray(t, dtype=float)
+    n = t.shape[0]
+    dt = t[1] - t[0]
+
+    def geometric_sum(u):
+        q = u * dt
+        q = q.real + 1j * (q.imag - 2 * np.pi * np.round(q.imag / (2 * np.pi)))
+        zero = q == 0
+        return np.exp(u * t[0]) * np.where(zero, n, np.expm1(n * q) / np.where(zero, 1, np.expm1(q)))
+
+    A = geometric_sum(z1[:, None] + z2[None, :])
+    C = geometric_sum(z1[:, None] + np.conj(z2)[None, :])
+    return np.block([[0.5 * np.real(A + C), 0.5 * np.imag(A - C)], [0.5 * np.imag(A + C), 0.5 * np.real(C - A)]])
+
+def get_single_gram_terms(t, z):
+    """Diagonal 2x2 Gram entries (cc, cs, ss) of each single damped sinusoid exp(z t), vectorized over z.
+
+    The same geometric sums as get_cross_gram (with z1 = z2), so the values match get_gram's.
+    """
+    t = np.asarray(t, dtype=float)
+    n = t.shape[0]
+    dt = t[1] - t[0]
+
+    def geometric_sum(u):
+        q = u * dt
+        q = q.real + 1j * (q.imag - 2 * np.pi * np.round(q.imag / (2 * np.pi)))
+        zero = q == 0
+        series = np.where(zero, n, np.expm1(n * q) / np.where(zero, 1, np.expm1(q)))
+        return np.exp(u * t[0]) * series
+
+    A = geometric_sum(2 * z)
+    C = geometric_sum(z + np.conj(z))
+    return 0.5 * np.real(A + C), 0.5 * np.imag(A - C), 0.5 * np.real(C - A)
+
+from scipy.linalg import solve_triangular as scipy_solve_triangular
+
+def grid_search_blocked(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, existing=None, min_novelty=0.0, B=None, transients=None):
+    """Bretthorst's single-signal log-probability on the (f, Q) grid of grid_search, computed exactly.
+
+    For one damped sinusoid the posterior depends on the data only through the damped sums
+    b = sum_t d(t) exp(z t), z = 2 pi f (i - 1 / (2 Q)) (real part: cos * decay, imaginary: sin * decay),
+    and the 2x2 Gram matrix g: RSS = sum d^2 - b^T g^-1 b and log p = (m - N)/2 log(RSS / sum d^2), as in
+    get_log_prob. At fixed Q the grid frequencies are evenly spaced, so z_j = z_0 + j dz, and with
+    j = a w + c, exp(z_j t) = exp(z_(a w) t) exp(c dz t) exactly. All F sums at that Q are then one
+    (F / w x n) @ (n x w) matrix product, needing (F / w + w) n exponentials instead of F n. Nothing is
+    approximated: same grid, model functions, Gram matrix and N; only the summation order differs.
+    No FFT, no padding or windowing: the sums run over exactly the samples of t.
+    With transients (as get_log_prob): the sums use d with the transient span removed, the 2x2 Gram
+    matrix is that of the candidate with the transient span removed (closed-form overlaps G Phi), and
+    N = 2BT - K.
+    Returns (f_space, Q_space, log_prob_space) like grid_search, novelty-masked candidates at -inf.
+    """
+    t = np.asarray(t, dtype=float)
+    d = np.asarray(remove_transients(jnp.asarray(d, dtype=float), transients), dtype=float)
+    transients_np = None if transients is None else FilterTransients(*(np.asarray(field) for field in transients))
+    f_space = np.linspace(f_min, f_max, f_points)
+    B = f_max - f_min if B is None else B
+    Q_margin = 1e-6 * (Q_max - Q_min)
+    Q_space = np.geomspace(Q_min + Q_margin, Q_max - Q_margin, Q_points)
+
+    m = 2
+    N = get_effective_samples(t, B, transients)
+    sum_sq_data = float(d @ d)
+    floor = np.finfo(float).eps * sum_sq_data
+    step = f_space[1] - f_space[0] if f_points > 1 else 0.0
+    width = int(np.ceil(np.sqrt(f_points)))
+    blocks = int(np.ceil(f_points / width))
+
+    novelty_parts = None
+    if existing is not None and min_novelty > 0 and np.asarray(existing).reshape(-1, 2).shape[0] > 0:
+        existing = np.asarray(existing, dtype=float).reshape(-1, 2)
+        z_e = -np.pi * existing[:, 0] / existing[:, 1] + 2j * np.pi * existing[:, 0]
+        L_e, D_e = get_equilibrated_cholesky(get_gram(t, jnp.asarray(z_e)), NOVELTY_JITTER)
+        L_e, D_e = np.asarray(L_e), np.asarray(D_e)
+        if np.all(np.isfinite(L_e)):
+            novelty_parts = (z_e, L_e, D_e)
+        else:
+            print("Warning: existing Gram matrix not factorizable; skipping novelty check.", flush=True)
+
+    log_prob_space = np.empty((f_points, Q_points))
+    for k, Q in enumerate(Q_space):
+        rate = 2 * np.pi * (1j - 1 / (2 * Q))                  # z = rate * f
+        giant = np.exp(np.outer(rate * (f_space[0] + np.arange(blocks) * width * step), t)) * d
+        baby = np.exp(np.outer(rate * np.arange(width) * step, t))
+        sums = (giant @ baby.T).ravel()[:f_points]           # b_cos + i b_sin for every grid frequency
+        z = rate * f_space
+        cc, cs, ss = get_single_gram_terms(t, z)
+        if transients_np is not None:                        # remove the transient span from each candidate
+            overlap = get_transient_overlap(t, z, transients_np, xp=np)   # (2 F, K): rows cos..., sin...
+            overlap_c, overlap_s = overlap[:f_points], overlap[f_points:]
+            cc = cc - np.sum(overlap_c ** 2, axis=1)
+            cs = cs - np.sum(overlap_c * overlap_s, axis=1)
+            ss = ss - np.sum(overlap_s ** 2, axis=1)
+        bc, bs = sums.real, sums.imag
+        determinant = cc * ss - cs ** 2
+        projection = np.where(determinant > 0, (ss * bc ** 2 - 2 * cs * bc * bs + cc * bs ** 2) / np.where(determinant > 0, determinant, 1.0), 0.0)
+        rss = np.maximum(sum_sq_data - projection, floor)
+        log_prob = 0.5 * (m - N) * np.log(rss / sum_sq_data)
+
+        if novelty_parts is not None:                        # as get_novelty_function, for all F candidates at once
+            z_e, L_e, D_e = novelty_parts
+            X = get_cross_gram_numpy(t, z_e, z) / D_e[:, None]   # (2 s, 2 F)
+            Y = scipy_solve_triangular(L_e, X, lower=True, check_finite=False)
+            novelty = 1.0 - (np.sum(Y[:, :f_points] ** 2, axis=0) + np.sum(Y[:, f_points:] ** 2, axis=0)) / (cc + ss)
+            log_prob = np.where(novelty >= min_novelty, log_prob, -np.inf)
+
+        log_prob_space[:, k] = log_prob
+
+    return jnp.asarray(f_space), jnp.asarray(Q_space), jnp.asarray(log_prob_space)
+
+def objective(t, d, B, f_min, f_max, Q_min, Q_max, transients=None):
     fs = numpyro.sample("fs", numpyro.distributions.Uniform(f_min, f_max).to_event(1))
     log_Qs = numpyro.sample("log_Qs", numpyro.distributions.Uniform(jnp.log(Q_min), jnp.log(Q_max)).to_event(1))
 
     Qs = numpyro.deterministic("Qs", jnp.exp(log_Qs))
     signals = jnp.stack((fs, Qs), axis=-1)
 
-    numpyro.factor("surface", get_log_prob(t, d, B, signals, model_error_db))
+    numpyro.factor("surface", get_log_prob(t, d, B, signals, transients))
  
 MAP_BOUND_TOLERANCE = 1e-3
 MAX_TREE_DEPTH = 7
 
-def map_refine_least_squares(t, d, B, signals, bounds, max_iterations=200, model_error_db=None):
+def map_refine_least_squares(t, d, B, signals, bounds, max_iterations=200, transients=None):
     """MAP refinement as bounded variable-projection least squares (scipy least_squares, method "trf").
 
     With m fixed, get_log_prob = (m - N)/2 log(RSS / sum d^2) is a decreasing function of the RSS, so
@@ -441,16 +667,15 @@ def map_refine_least_squares(t, d, B, signals, bounds, max_iterations=200, model
     (no sigmoid, so no steps spent pushing towards an edge that can only be reached at infinity).
     Gauss-Newton trust-region steps (its model J^T J is positive semi-definite) with the exact Jacobian
     of r, one column per parameter (lax.map over JVPs, so memory stays at one n-vector per column).
-    The residual is scaled by sqrt((N - m) / RSS_0), so the cost is in nats to first order (RSS_0 includes
-    the model-error variance when model_error_db is given; the minimizer is the same either way, since
-    the log probability is a decreasing function of the RSS for any model_error_db).
+    The residual is scaled by sqrt((N - m) / RSS_0), so the cost is in nats to first order. With
+    transients, they are fitted alongside (get_projection_pieces) and N = 2BT - K.
     max_iterations caps the function evaluations (about one per iteration).
     """
     fs0, Qs0 = unpack_signals(signals, sort=False)
     bounds = jnp.asarray(bounds).reshape(-1, 4)
     s = fs0.shape[0]
     m = 2 * s
-    N = int(2 * t[-1] * B)
+    N = get_effective_samples(t, B, transients)
 
     lower = jnp.concatenate((bounds[:, 0], jnp.log(bounds[:, 2])))
     upper = jnp.concatenate((bounds[:, 1], jnp.log(bounds[:, 3])))
@@ -464,12 +689,10 @@ def map_refine_least_squares(t, d, B, signals, bounds, max_iterations=200, model
 
     def residual(p):
         fs, Qs = unpack_signals(to_signals(p), sort=False)
-        return get_projection_pieces(t, d, fs, Qs)[3]
+        return get_projection_pieces(t, d, fs, Qs, transients)[3]
 
-    start_log_prob = float(get_log_prob(t, d, B, to_signals(p0), model_error_db))
+    start_log_prob = float(get_log_prob(t, d, B, to_signals(p0), transients))
     rss0 = float(jnp.sum(residual(p0) ** 2))
-    if model_error_db is not None:
-        rss0 += 10.0 ** (model_error_db / 10.0) * float(jnp.sum(d ** 2))
     scale = np.sqrt(max(N - m, 1) / max(rss0, np.finfo(np.float64).tiny))
 
     residual_jit = jax.jit(residual)
@@ -492,7 +715,7 @@ def map_refine_least_squares(t, d, B, signals, bounds, max_iterations=200, model
         return jnp.stack((fs0, Qs0), axis=-1), {**failure, "message": str(error)}
 
     p_result = jnp.clip(jnp.asarray(result.x), BOX_INTERIOR, 1.0 - BOX_INTERIOR)   # trf may stop exactly on a bound
-    final_log_prob = float(get_log_prob(t, d, B, to_signals(p_result), model_error_db))
+    final_log_prob = float(get_log_prob(t, d, B, to_signals(p_result), transients))
     accepted = bool(np.isfinite(final_log_prob) and final_log_prob >= start_log_prob)
     p_final = p_result if accepted else p0
     near_bound = (p_final < MAP_BOUND_TOLERANCE) | (p_final > 1.0 - MAP_BOUND_TOLERANCE)
@@ -502,7 +725,7 @@ def map_refine_least_squares(t, d, B, signals, bounds, max_iterations=200, model
     at_bound = int(jnp.sum(signal_at_bound))
 
     def log_prob_x(x):
-        return get_log_prob(t, d, B, jnp.stack((x[:s], jnp.exp(x[s:])), axis=-1), model_error_db)
+        return get_log_prob(t, d, B, jnp.stack((x[:s], jnp.exp(x[s:])), axis=-1), transients)
 
     scaled_gradient = jnp.abs(jax.grad(log_prob_x)(lower + width * p_final) * width)
     signal_gradient = jnp.maximum(scaled_gradient[:s], scaled_gradient[s:])
@@ -520,7 +743,7 @@ def map_refine_least_squares(t, d, B, signals, bounds, max_iterations=200, model
     }
     return to_signals(p_final), info
 
-def map_refine(t, d, B, signals, bounds, method="trf", max_iterations=200, gtol=1e-6, model_error_db=None):
+def map_refine(t, d, B, signals, bounds, method="trf", max_iterations=200, gtol=1e-6, transients=None):
     """Refine a starting point to the posterior mode (MAP) within the NUTS prior box.
 
     method "trf" (default): bounded least squares, see map_refine_least_squares. The trust-region
@@ -543,7 +766,7 @@ def map_refine(t, d, B, signals, bounds, method="trf", max_iterations=200, gtol=
     The result is accepted only if it does not lower the log probability.
     """
     if method == "trf":
-        return map_refine_least_squares(t, d, B, signals, bounds, max_iterations=max_iterations, model_error_db=model_error_db)
+        return map_refine_least_squares(t, d, B, signals, bounds, max_iterations=max_iterations, transients=transients)
 
     fs0, Qs0 = unpack_signals(signals, sort=False)
     bounds = jnp.asarray(bounds).reshape(-1, 4)
@@ -561,7 +784,7 @@ def map_refine(t, d, B, signals, bounds, method="trf", max_iterations=200, gtol=
         return jnp.stack((x[:s], jnp.exp(x[s:])), axis=-1)
 
     def negative_log_prob(u):
-        return -get_log_prob(t, d, B, to_signals(u), model_error_db)
+        return -get_log_prob(t, d, B, to_signals(u), transients)
 
     gradient = jax.grad(negative_log_prob)
     value_and_grad = jax.jit(jax.value_and_grad(negative_log_prob))
@@ -610,7 +833,7 @@ def map_refine(t, d, B, signals, bounds, method="trf", max_iterations=200, gtol=
     # Convergence check (one extra gradient): d log p / d(x / box width) in (f, log Q),
     # so f and log Q are comparable, in nats per box width. Near zero = stationary.
     def log_prob_x(x):
-        return get_log_prob(t, d, B, jnp.stack((x[:s], jnp.exp(x[s:])), axis=-1), model_error_db)
+        return get_log_prob(t, d, B, jnp.stack((x[:s], jnp.exp(x[s:])), axis=-1), transients)
 
     x_final = lower + width * p_final
     scaled_gradient = jnp.abs(jax.grad(log_prob_x)(x_final) * width)
@@ -672,7 +895,7 @@ def get_nuts_diagnostics(fs, log_Qs, extra_fields, max_tree_depth=MAX_TREE_DEPTH
 
 SAMPLE_BLOCK = 50
 
-def nuts(t, d, B, signals, bounds, warmup, sample, chains, rng_key_value=None, refine=True, return_diagnostics=False, tag="", sample_seconds=None, model_error_db=None):
+def nuts(t, d, B, signals, bounds, warmup, sample, chains, rng_key_value=None, refine=True, return_diagnostics=False, tag="", sample_seconds=None, transients=None):
     """NUTS from the given signals, then MAP refinement from the best draw.
 
     sample is the maximum number of post-warmup draws per chain. With sample_seconds > 0, draws are
@@ -693,6 +916,17 @@ def nuts(t, d, B, signals, bounds, warmup, sample, chains, rng_key_value=None, r
     Q_init = jnp.exp(jnp.clip(jnp.log(Q_init), jnp.log(Qs_min) + log_Q_inset, jnp.log(Qs_max) - log_Q_inset))
     init_strategy = init_to_value(values={"fs": f_init, "log_Qs": jnp.log(Q_init)})
 
+    if REFINE_MODE == "map":                                   # no sampling: refine from the (box-clipped) greedy positions
+        returned_signals, map_info = map_refine(t, d, B, jnp.stack((f_init, Q_init), axis=-1), bounds, transients=transients)
+        prefix = f"{tag} " if tag else ""
+        print(
+            f"{prefix}MAP refinement without NUTS ({len(returned_signals)} signals): accepted={map_info['accepted']}, "
+            f"+{map_info['improvement']:.3f} nats, {map_info['iterations']} iterations; {map_info['message']}\n",
+            flush=True,
+        )
+        return (returned_signals, bounds, None) if return_diagnostics else (returned_signals, bounds)
+    refine = refine and REFINE_MODE != "nuts"
+
     if rng_key_value is None:
         rng_key_value = random.randint(1, 10_000)
 
@@ -700,7 +934,7 @@ def nuts(t, d, B, signals, bounds, warmup, sample, chains, rng_key_value=None, r
     kernel = NUTS(objective, init_strategy=init_strategy, max_tree_depth=MAX_TREE_DEPTH)
     time_limited = sample_seconds is not None and sample_seconds > 0
     block = min(SAMPLE_BLOCK, sample) if time_limited else sample
-    model_kwargs = dict(t=t, d=d, B=B, f_min=fs_min, f_max=fs_max, Q_min=Qs_min, Q_max=Qs_max, model_error_db=model_error_db)
+    model_kwargs = dict(t=t, d=d, B=B, f_min=fs_min, f_max=fs_max, Q_min=Qs_min, Q_max=Qs_max, transients=transients)
     extra_names = ("potential_energy", "diverging", "accept_prob", "num_steps")
 
     mcmc = MCMC(kernel, num_warmup=warmup, num_samples=block, num_chains=chains, chain_method="parallel", progress_bar=False)
@@ -759,7 +993,7 @@ def nuts(t, d, B, signals, bounds, warmup, sample, chains, rng_key_value=None, r
     # potential energy includes the unconstraining Jacobian, so get_log_prob is evaluated
     # directly; lax.map keeps memory at one evaluation at a time.
     candidate_signals = jnp.stack((draws[..., 0], jnp.exp(draws[..., 1])), axis=-1)
-    draw_log_probs = jax.lax.map(lambda candidate: get_log_prob(t, d, B, candidate, model_error_db), candidate_signals)
+    draw_log_probs = jax.lax.map(lambda candidate: get_log_prob(t, d, B, candidate, transients), candidate_signals)
     draw_log_probs = jnp.where(jnp.isfinite(draw_log_probs), draw_log_probs, -jnp.inf)
     selected_index = jnp.argmax(draw_log_probs)
     selected = draws[selected_index]
@@ -769,7 +1003,7 @@ def nuts(t, d, B, signals, bounds, warmup, sample, chains, rng_key_value=None, r
     returned_bounds = bounds[selected_order]
 
     if refine:
-        returned_signals, map_info = map_refine(t, d, B, returned_signals, returned_bounds, model_error_db=model_error_db)
+        returned_signals, map_info = map_refine(t, d, B, returned_signals, returned_bounds, transients=transients)
         prefix = f"{tag} " if tag else ""
         print(
             f"{prefix}MAP refinement ({len(returned_signals)} signals): accepted={map_info['accepted']}, "
@@ -789,7 +1023,7 @@ def nuts(t, d, B, signals, bounds, warmup, sample, chains, rng_key_value=None, r
 # Orchestrators ---------------------------------------------------------------------------
 
 def _run_grid_search(args):
-    t, d, task, existing, min_novelty, B = args
+    t, d, task, existing, min_novelty, B, transients = args
 
     return grid_search(
         t=t,
@@ -803,11 +1037,28 @@ def _run_grid_search(args):
         existing=existing,
         min_novelty=min_novelty,
         B=B,
+        transients=transients,
     )
 
-def grid_search_orchestrator(path, signals, t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, cores, min_novelty=0.0, B=None):
+def grid_search_orchestrator(path, signals, t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, cores, min_novelty=0.0, B=None, transients=None):
     f_margin = 1e-6 * (f_max - f_min)
     full_f_space = np.linspace(f_min + f_margin, f_max - f_margin, f_points)
+
+    if GRID_METHOD == "blocked":
+        existing = np.asarray(signals).reshape(-1, 2)
+        B = f_max - f_min if B is None else B
+        try:
+            from threadpoolctl import threadpool_limits
+            limits = threadpool_limits(limits=max(1, int(cores)))
+        except ImportError:                                      # BLAS then uses its default thread count
+            limits = None
+        try:
+            probability_surface = grid_search_blocked(t, d, float(full_f_space[0]), float(full_f_space[-1]), Q_min, Q_max, f_points, Q_points,
+                                                      existing=existing, min_novelty=min_novelty, B=B, transients=transients)
+        finally:
+            if limits is not None:
+                limits.unregister()
+        return select_grid_maximum(path, signals, probability_surface)
 
     boundaries = np.linspace(
         0, f_points, cores + 1, dtype=int
@@ -832,7 +1083,7 @@ def grid_search_orchestrator(path, signals, t, d, f_min, f_max, Q_min, Q_max, f_
 
     existing = np.asarray(signals).reshape(-1, 2)
     B = f_max - f_min if B is None else B
-    args = [(t, d, task, existing, min_novelty, B) for task in tasks]
+    args = [(t, d, task, existing, min_novelty, B, transients) for task in tasks]
 
     ctx = mp.get_context("spawn")
 
@@ -854,7 +1105,11 @@ def grid_search_orchestrator(path, signals, t, d, f_min, f_max, Q_min, Q_max, f_
         Q_space,
         log_prob_space,
     )
+    return select_grid_maximum(path, signals, probability_surface)
 
+def select_grid_maximum(path, signals, probability_surface):
+    """Plot the surface and return the (f, Q) of its maximum, or None if every candidate is masked."""
+    f_space, Q_space, log_prob_space = probability_surface
     if not bool(jnp.any(jnp.isfinite(log_prob_space))):
         return None
 
@@ -869,7 +1124,7 @@ def grid_search_orchestrator(path, signals, t, d, f_min, f_max, Q_min, Q_max, f_
     return signal
 
 def _nuts_worker(args):
-    checkpoint, t, d, B, warmup, sample, cores_per_worker, seed, tag, sample_seconds, model_error_db = args
+    checkpoint, t, d, B, warmup, sample, cores_per_worker, seed, tag, sample_seconds, transients = args
     signals, bounds = checkpoint[0], checkpoint[1]
 
     return nuts(
@@ -884,10 +1139,10 @@ def _nuts_worker(args):
         rng_key_value=seed,
         tag=tag,
         sample_seconds=sample_seconds,
-        model_error_db=model_error_db,
+        transients=transients,
     )
 
-def nuts_orchestrator(checkpoints, t, d, B, warmup, sample, devices, tag="", sample_seconds=None, model_error_db=None):
+def nuts_orchestrator(checkpoints, t, d, B, warmup, sample, devices, tag="", sample_seconds=None, transients=None):
     if not checkpoints:
         return []
 
@@ -895,7 +1150,7 @@ def nuts_orchestrator(checkpoints, t, d, B, warmup, sample, devices, tag="", sam
     n_workers = min(devices, n_checkpoints)
     devices_per_worker = max(1, devices // n_checkpoints)
 
-    tasks = [(checkpoint, t, d, B, warmup, sample, devices_per_worker, index, tag, sample_seconds, model_error_db) for index, checkpoint in enumerate(checkpoints)]
+    tasks = [(checkpoint, t, d, B, warmup, sample, devices_per_worker, index, tag, sample_seconds, transients) for index, checkpoint in enumerate(checkpoints)]
     ctx = mp.get_context("spawn")
 
     with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as executor:
@@ -904,7 +1159,7 @@ def nuts_orchestrator(checkpoints, t, d, B, warmup, sample, devices, tag="", sam
     return optimized_checkpoints
 
 def _colony_worker(args):
-    ind, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices_per_colony, cores_per_colony, diagnostics, signal_step, path, min_novelty, prune, fit_edge_gain, ringing_db, max_trim_seconds, filter_order, core_gain, max_condition, model_error_db, sample_seconds, downsample, selection = args
+    ind, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices_per_colony, cores_per_colony, diagnostics, signal_step, path, min_novelty, prune, fit_edge_gain, trim_seconds, filter_order, core_gain, max_condition, sample_seconds, downsample, selection = args
     n_subbands = len(band_edges) - 1
     core_min = float(band_edges[ind])
     core_max = float(band_edges[ind + 1])
@@ -920,18 +1175,18 @@ def _colony_worker(args):
     core = (core_min, core_max, ind == n_subbands - 1)
     filter_band = (filter_min, filter_max, core_edge_gain)
 
-    signals, bounds, posterior_variance, marginal = colony(t_raw, d_raw, fit_min, fit_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices_per_colony, cores_per_colony, diagnostics, signal_step, colony_path, min_novelty, prune, core, ringing_db, max_trim_seconds, filter_band, filter_order, max_condition, model_error_db, sample_seconds, downsample, selection)
+    signals, bounds, posterior_variance, marginal = colony(t_raw, d_raw, fit_min, fit_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices_per_colony, cores_per_colony, diagnostics, signal_step, colony_path, min_novelty, prune, core, trim_seconds, filter_band, filter_order, max_condition, sample_seconds, downsample, selection)
 
     marginal["summary"]["subband"] = ind + 1
     return ind, np.asarray(signals), np.asarray(bounds), posterior_variance, marginal
 
-def colony_orchestrator(path, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, min_novelty=0.0, prune=False, fit_edge_gain=DEFAULT_FIT_EDGE_GAIN, ringing_db=DEFAULT_RINGING_DB, max_trim_seconds=DEFAULT_MAX_TRIM_SECONDS, filter_order=DEFAULT_FILTER_ORDER, core_gain=DEFAULT_CORE_GAIN, max_condition=DEFAULT_MAX_CONDITION, model_error_db=DEFAULT_MODEL_ERROR_DB, sample_seconds=None, downsample=True, selection=DEFAULT_SELECTION):
+def colony_orchestrator(path, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, min_novelty=0.0, prune=False, fit_edge_gain=DEFAULT_FIT_EDGE_GAIN, trim_seconds=DEFAULT_TRIM_SECONDS, filter_order=DEFAULT_FILTER_ORDER, core_gain=DEFAULT_CORE_GAIN, max_condition=DEFAULT_MAX_CONDITION, sample_seconds=None, downsample=True, selection=DEFAULT_SELECTION):
     n_subbands = len(band_edges) - 1
     n_workers = min(devices, n_subbands)
     devices_per_colony = devices // n_workers
     cores_per_colony = cores // n_workers
 
-    tasks = [(ind, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices_per_colony, cores_per_colony, diagnostics, signal_step, path, min_novelty, prune, fit_edge_gain, ringing_db, max_trim_seconds, filter_order, core_gain, max_condition, model_error_db, sample_seconds, downsample, selection) for ind in range(n_subbands)]
+    tasks = [(ind, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices_per_colony, cores_per_colony, diagnostics, signal_step, path, min_novelty, prune, fit_edge_gain, trim_seconds, filter_order, core_gain, max_condition, sample_seconds, downsample, selection) for ind in range(n_subbands)]
     ctx = mp.get_context("spawn")
 
     with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as executor:
@@ -1042,23 +1297,13 @@ def get_condition_number(t, d, B, signals):
     k2 = jnp.sqrt(max_eigenvalue / min_eigenvalue)
     return k2
 
-def get_model(t, d, signals):
+def get_model(t, d, signals, transients=None):
+    """Least-squares fit of the signals (and, with transients, the filter transients) to d, as a time
+    series. Includes the transient part, since that is part of the filtered data being modelled."""
     fs, Qs = unpack_signals(signals)
-    ks = jnp.pi * fs / Qs
-
-    omegas = 2.0 * jnp.pi * fs
-    arg = omegas[:, None] * t[None, :]
-    decay = jnp.exp(-ks[:, None] * t[None, :])
-
-    G = jnp.vstack((
-        jnp.cos(arg) * decay,
-        jnp.sin(arg) * decay,
-    ))
-
-    coefficients = jnp.linalg.lstsq(G.T, d, rcond=None)[0]
-
-    model =  G.T @ coefficients
-    return model
+    if fs.shape[0] == 0:
+        return d - remove_transients(d, transients)
+    return d - get_projection_pieces(t, d, fs, Qs, transients)[3]
 
 def get_parameter_model(t, start_hours, reference_hours, fs, Qs, amplitudes, phases, gain=None):
     """Model sum_j A_j exp(-pi f_j t / Q_j) sin(2 pi f_j t + phi_j) from given amplitudes and phases.
@@ -1099,7 +1344,7 @@ def get_band_mask(n, sample_spacing, band_min, band_max, taper=MARGINAL_TAPER_HZ
     mask[high] = np.sin(0.5 * np.pi * (band_max - frequencies[high]) / taper) ** 2
     return mask
 
-def get_linear_fit(t, d, fs, Qs, band=None):
+def get_linear_fit(t, d, fs, Qs, band=None, extra_basis=None):
     """Amplitudes and phases of fixed (f, Q) by linear least squares on (t, d).
 
     With band = (f_min, f_max), the same linear operator W (a real-FFT band mask, get_band_mask) is
@@ -1109,7 +1354,8 @@ def get_linear_fit(t, d, fs, Qs, band=None):
     W g_j is fitted with the coefficient of the unmasked g_j, so the amplitudes are unaffected by W.
     Householder QR, as in get_statistics. Returns (model, data, amplitudes, phases): the model and
     data as compared (masked when band is given), and A, phi of A exp(-pi f t / Q) sin(2 pi f t + phi)
-    at t = 0 of the record.
+    at t = 0 of the record. extra_basis: (k, n) further functions fitted alongside (e.g. the filter
+    transients), masked like the rest; their coefficients are not returned.
     """
     t = np.asarray(t, dtype=float)
     d = np.asarray(d, dtype=float)
@@ -1117,6 +1363,8 @@ def get_linear_fit(t, d, fs, Qs, band=None):
     Qs = jnp.asarray(Qs, dtype=float)
     _, E = get_basis(jnp.asarray(t), fs, Qs)
     G = np.asarray(jnp.concatenate((jnp.real(E), jnp.imag(E))))   # (m, n): [cos * decay; sin * decay]
+    if extra_basis is not None:
+        G = np.concatenate((G, np.asarray(extra_basis, dtype=float)))
     if band is not None:
         mask = get_band_mask(len(t), t[1] - t[0], *band)
         d = np.fft.irfft(np.fft.rfft(d) * mask, n=len(t))
@@ -1125,8 +1373,9 @@ def get_linear_fit(t, d, fs, Qs, band=None):
     Ud = U.T @ jnp.asarray(d)
     beta = solve_triangular(R, Ud, lower=False)
     k = fs.shape[0]
-    amplitudes = jnp.sqrt(beta[:k] ** 2 + beta[k:] ** 2)
-    phases = jnp.atan2(beta[:k], beta[k:])
+    cosine_coefficients, sine_coefficients = beta[:k], beta[k:2 * k]    # any extra_basis coefficients follow
+    amplitudes = jnp.sqrt(cosine_coefficients ** 2 + sine_coefficients ** 2)
+    phases = jnp.atan2(cosine_coefficients, sine_coefficients)
     return np.asarray(U @ Ud), d, np.asarray(amplitudes), np.asarray(phases)
 
 # Evaluation (minor) ----------------------------------------------------------------------
@@ -1196,34 +1445,13 @@ def get_snr(t, d, B, signals):
     snr = ((m / N) * (1 + ((1 / m) * sum_sq_proj / noise_variance))) ** (1 / 2)
     return snr
 
-def get_phasor(t, d, signals):
+def get_phasor(t, d, signals, transients=None):
+    """Amplitudes and phases (A, phi of A exp(-pi f t / Q) sin(2 pi f t + phi), at t = 0) of the
+    f-sorted signals, from the same fit as get_model."""
     fs, Qs = unpack_signals(signals)
-    ks = jnp.pi * fs / Qs
-    
-    omegas = 2.0 * jnp.pi * fs
-    arg = omegas[:, None] * t[None, :]
-    decay = jnp.exp(-ks[:, None] * t[None, :])
-
-    G = jnp.vstack((
-        jnp.cos(arg) * decay,
-        jnp.sin(arg) * decay,
-    ))
-    g = G @ G.T
-
-    eigenvalues, eigenvectors = jnp.linalg.eigh(g)
-    threshold = jnp.finfo(g.dtype).eps ** 0.5 * jnp.max(eigenvalues)
-    eigenvalues = jnp.where(eigenvalues > threshold, eigenvalues, threshold)
-    H = (eigenvectors / jnp.sqrt(eigenvalues)).T @ G
-    h = H @ d
-    
-
-    beta = eigenvectors @ (h / jnp.sqrt(eigenvalues))
-    n_components = fs.shape[0]
-
-    cosine_coefficients = beta[:n_components]
-    sine_coefficients = beta[n_components:]
-
-    amplitudes = jnp.sqrt(cosine_coefficients**2 + sine_coefficients**2)
+    c = get_projection_pieces(t, d, fs, Qs, transients)[2]
+    cosine_coefficients, sine_coefficients = jnp.real(c), -jnp.imag(c)
+    amplitudes = jnp.sqrt(cosine_coefficients ** 2 + sine_coefficients ** 2)
     phases = jnp.atan2(cosine_coefficients, sine_coefficients)
     return amplitudes, phases
 
@@ -1280,7 +1508,7 @@ def get_uncertainties(t, d, B, signals):
 
 # Evaluation (all) ------------------------------------------------------------------------
 
-def get_bretthorst_glob_ll(N, sum_sq_data, sum_sq_proj, rss, fisher, fs, Qs, f_min, f_max, Q_min, Q_max, model_error_fraction=0.0):
+def get_bretthorst_glob_ll(N, sum_sq_data, sum_sq_proj, rss, fisher, fs, Qs, f_min, f_max, Q_min, Q_max):
     """Bretthorst (1988) global likelihood log P(D | s signals), up to a model-independent constant.
 
     Built from quantities at the MAP. Priors:
@@ -1316,15 +1544,13 @@ def get_bretthorst_glob_ll(N, sum_sq_data, sum_sq_proj, rss, fisher, fs, Qs, f_m
 
     s = 0 (noise only): lgamma(N/2) - log 2 - log log R_sigma - (N/2) log(sum d^2 / 2).
 
-    Model error: as in get_log_prob, the residual is noise plus model error, so RSS is replaced by
-    RSS + model_error_fraction sum d^2 (= RSS + n sigma^2_model) in the sigma term and in the
-    determined-direction threshold (s = 0: sum d^2 (1 + model_error_fraction)). The fit then earns no
-    evidence for structure below the model error, consistent with the objective and the covariance.
+    With filter transients (get_statistics), every quantity is that of the data with the transient span
+    removed: N = 2BT - K, sum d^2 = sum d_perp^2, and P and RSS from the fit with the transients included.
+    The transient amplitudes are common to every model, so their prior factor cancels between models.
     """
     n_signals = fs.shape[0]
     log_2 = jnp.log(2.0)
     log_log_R_sigma = jnp.log(jnp.log(BRETTHORST_RATIO_SIGMA))
-    rss = rss + model_error_fraction * sum_sq_data
 
     if n_signals == 0:
         return jsp.gammaln(N / 2) - log_2 - log_log_R_sigma - (N / 2) * jnp.log(rss / 2)
@@ -1361,26 +1587,33 @@ def get_bretthorst_glob_ll(N, sum_sq_data, sum_sq_proj, rss, fisher, fs, Qs, f_m
 
     return delta_term + location_term + labelling_term + sigma_term
 
-def get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=DEFAULT_MAX_CONDITION, model_error_db=DEFAULT_MODEL_ERROR_DB, selection=DEFAULT_SELECTION):
+def get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=DEFAULT_MAX_CONDITION, transients=None, selection=DEFAULT_SELECTION):
     """Fit statistics at the given signals. Returns (log_prob, glob_ll, noise_variance, snr, k2, fs, Qs,
     fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score): glob_ll is Bretthorst's global
-    likelihood, bic the BIC, and score the one named by selection (-inf for an invalid model)."""
+    likelihood, bic the BIC, and score the one named by selection (-inf for an invalid model).
+
+    With transients, the K filter-transient functions Phi are fitted alongside with free amplitudes:
+    everything is computed for the data and the signal basis with the transient span removed
+    (d_perp = d - Phi Phi^T d, G_perp = G - G Phi Phi^T), with N = 2BT - K. The amplitudes are the same
+    as those of the joint fit of signals and transients, the Fisher matrix has both the signal
+    amplitudes and the transient span profiled out, and the VIF includes collinearity with the transients.
+    """
     fs, Qs = unpack_signals(signals)
     n_signals = fs.shape[0]
     m = 2 * n_signals
-    N = int(2 * t[-1] * B)
-    sum_sq_data = jnp.sum(d ** 2)
+    N = get_effective_samples(t, B, transients)
+    n_free = len(d) - get_transient_count(transients)       # samples left once the transients are fitted
+    d_perp = remove_transients(d, transients)
+    sum_sq_data = jnp.sum(d_perp ** 2)
     safe_sum_sq_data = jnp.maximum(sum_sq_data, jnp.finfo(d.dtype).tiny)
     dof = N - m - 2
     safe_dof = jnp.maximum(dof, 1)
-    # Model-error variance as a fraction of mean(d^2): sigma^2_model = model_error_fraction mean(d^2).
-    model_error_fraction = 0.0 if model_error_db is None else 10.0 ** (model_error_db / 10.0)
 
     if n_signals == 0:
         sum_sq_proj = jnp.asarray(0.0, dtype=d.dtype)
         rss = sum_sq_data
         fisher = jnp.empty((0, 0), dtype=d.dtype)
-        residual_sq = (N / len(d)) * sum_sq_data
+        residual_sq = (N / n_free) * sum_sq_data
         full_rank = True
         in_bounds = True
         k2 = jnp.asarray(1.0, dtype=d.dtype)
@@ -1395,32 +1628,35 @@ def get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=D
         G = jnp.concatenate((jnp.real(E), jnp.imag(E)))   # (m, n): [cos * decay; sin * decay]
         g = G @ G.T
         g = 0.5 * (g + g.T)
+        G_perp = G if transients is None else G - (G @ transients.basis) @ transients.basis.T
 
         k2 = jnp.asarray(get_basis_condition(t, jnp.stack((fs, Qs), axis=-1)), dtype=d.dtype)
 
         # Projection via Householder QR (backward stable; no eigendecomposition).
-        G_qr = G.T
+        G_qr = G_perp.T
         U, R = jnp.linalg.qr(G_qr, mode="reduced")
-        Ud = U.T @ d
+        Ud = U.T @ d_perp
         sum_sq_proj = jnp.sum(Ud ** 2)
-        residual = d - U @ Ud
+        residual = d_perp - U @ Ud
         rss = jnp.sum(residual ** 2)                    # raw RSS over len(d) samples
-        residual_sq = (N / len(d)) * rss                # effective-N scaling, for BIC only
+        residual_sq = (N / n_free) * rss                # effective-N scaling, for BIC only
         diagonal = jnp.abs(jnp.diag(R))
         tolerance = jnp.finfo(G_qr.dtype).eps * max(G_qr.shape) * jnp.max(diagonal)
         full_rank = jnp.all(diagonal > tolerance)
         in_bounds = jnp.all((fs >= f_min) & (fs <= f_max) & (Qs >= Q_min) & (Qs <= Q_max))
 
-        # Amplitudes: G^T beta = U R beta = U U^T d  =>  R beta = U^T d
+        # Amplitudes: G_perp^T beta = U R beta = U U^T d_perp  =>  R beta = U^T d_perp (the same beta as in
+        # the joint fit of signals and transients).
         beta = solve_triangular(R, Ud, lower=False)
         cosine_coefficients = beta[:n_signals]
         sine_coefficients = beta[n_signals:]
         amplitudes = jnp.sqrt(cosine_coefficients ** 2 + sine_coefficients ** 2)
         phases = jnp.atan2(cosine_coefficients, sine_coefficients)
 
-        # Variance inflation factor per basis function: VIF_i = (g^-1)_ii g_ii = ||row_i(R^-1)||^2 g_ii.
-        # Per signal, report the worse of its cos/sin columns. VIF >> 10 means the signal
-        # is largely explained by the others (not resolved).
+        # Variance inflation factor per basis function: VIF_i = (g_perp^-1)_ii g_ii = ||row_i(R^-1)||^2 g_ii,
+        # with g the signals' own Gram matrix, so a signal largely explained by the others or by the
+        # transients is inflated. Per signal, report the worse of its cos/sin columns. VIF >> 10 means the
+        # signal is not resolved.
         R_inv = solve_triangular(R, jnp.eye(m, dtype=R.dtype), lower=False)
         vif_basis = jnp.sum(R_inv ** 2, axis=1) * jnp.diag(g)
         vif = jnp.maximum(vif_basis[:n_signals], vif_basis[n_signals:])
@@ -1434,7 +1670,8 @@ def get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=D
         dmu_df = jnp.real(weights * dz_df[:, None])
         dmu_dQ = jnp.real(weights * dz_dQ[:, None])
         J = jnp.stack((dmu_df, dmu_dQ), axis=1).reshape(m, -1).T   # (n, m), columns [f1, Q1, f2, Q2, ...]
-        J_perp = J - U @ (U.T @ J)                                   # remove the amplitude subspace
+        J_perp = remove_transients(J, transients)                    # remove the transient span ...
+        J_perp = J_perp - U @ (U.T @ J_perp)                         # ... and the amplitude subspace (U is orthogonal to it)
         fisher = J_perp.T @ J_perp
         fisher = 0.5 * (fisher + fisher.T)
 
@@ -1447,34 +1684,27 @@ def get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=D
         safe_f_eigenvalues = jnp.maximum(f_eigenvalues, f_floor)
         covariance_scaled = (f_eigenvectors / safe_f_eigenvalues[None, :]) @ f_eigenvectors.T
 
-        # Posterior-consistent noise level: raw RSS plus the model-error variance over n samples
-        # (n sigma^2_model = 10^(model_error_db / 10) sum d^2, as in get_log_prob), over the effective
-        # degrees of freedom N = 2BT. This is the Laplace covariance of get_log_prob with model error.
-        posterior_variance = (rss + model_error_fraction * safe_sum_sq_data) / safe_dof
+        # Posterior-consistent noise level: raw RSS over the effective degrees of freedom N = 2BT - K.
+        posterior_variance = rss / safe_dof
         covariance = posterior_variance * covariance_scaled / jnp.outer(fisher_scale, fisher_scale)
         unc = jnp.sqrt(jnp.maximum(jnp.diag(covariance), 0.0))
         fs_unc = unc[::2]
         Qs_unc = unc[1::2]
 
-    noise_variance = (residual_sq + model_error_fraction * (N / len(d)) * safe_sum_sq_data) / safe_dof
+    noise_variance = residual_sq / safe_dof
     noise_floor = jnp.finfo(d.dtype).eps * safe_sum_sq_data / safe_dof
     noise_variance = jnp.maximum(noise_variance, noise_floor)
 
     ratio = jnp.clip(sum_sq_proj / safe_sum_sq_data, 0.0, 1.0 - jnp.finfo(d.dtype).eps)
-    log_prob = 0.5 * (m - N) * jnp.log(1.0 - ratio + model_error_fraction)   # = get_log_prob(..., model_error_db)
+    log_prob = 0.5 * (m - N) * jnp.log(1.0 - ratio)   # = get_log_prob
     snr = jnp.where(m > 0, jnp.sqrt((m / jnp.maximum(N, 1)) * (1.0 + sum_sq_proj / (m * noise_variance))), 0.0)
 
-    # BIC, the model-selection score, as log L_max - (k / 2) log N (higher is better; -2x this is the
-    # usual BIC). Gaussian errors over N = 2BT effective samples: noise plus a model error of at least
-    # sigma^2_model = 10^(model_error_db / 10) mean(d^2). Maximized over the amplitudes and over
-    # sigma^2 >= sigma^2_model:
-    #   sigma^2 = max(RSS_eff / N, sigma^2_model),  log L_max = -(N / 2) log(2 pi sigma^2) - RSS_eff / (2 sigma^2).
-    # Above the floor this is the usual -(N / 2) (log(2 pi RSS_eff / N) + 1); below it an extra signal gains
-    # only Delta RSS_eff / (2 sigma^2_model), so the 2 log N penalty wins once the fit reaches the model error.
-    # k = 4 per signal (f, Q and two amplitudes); sigma is common to every model and left out.
-    mean_sq_data = safe_sum_sq_data / len(d)
-    model_variance = jnp.maximum(model_error_fraction * mean_sq_data, jnp.finfo(d.dtype).eps * mean_sq_data)
-    ml_variance = jnp.maximum(residual_sq / jnp.maximum(N, 1), model_variance)
+    # BIC, as log L_max - (k / 2) log N (higher is better; -2x this is the usual BIC). Gaussian errors
+    # over N = 2BT - K effective samples, maximized over the amplitudes and sigma^2 = RSS_eff / N:
+    # log L_max = -(N / 2) (log(2 pi RSS_eff / N) + 1). k = 4 per signal (f, Q and two amplitudes); sigma
+    # and the transient amplitudes are common to every model and left out.
+    mean_sq_data = safe_sum_sq_data / n_free
+    ml_variance = jnp.maximum(residual_sq / jnp.maximum(N, 1), jnp.finfo(d.dtype).eps * mean_sq_data)
     log_likelihood = -0.5 * N * jnp.log(2.0 * jnp.pi * ml_variance) - residual_sq / (2.0 * ml_variance)
     bic_score = log_likelihood - 2.0 * n_signals * jnp.log(jnp.maximum(N, 1))
     # A basis above max_condition is not a resolved model (a signal is a combination of the others).
@@ -1482,7 +1712,7 @@ def get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=D
     bic = jnp.where(valid, bic_score, -jnp.inf)
 
     # Bretthorst global likelihood (the default model-selection score; see DEFAULT_SELECTION).
-    bretthorst = get_bretthorst_glob_ll(N, sum_sq_data, sum_sq_proj, rss, fisher, fs, Qs, f_min, f_max, Q_min, Q_max, model_error_fraction)
+    bretthorst = get_bretthorst_glob_ll(N, sum_sq_data, sum_sq_proj, rss, fisher, fs, Qs, f_min, f_max, Q_min, Q_max)
     bretthorst_valid = valid & (rss > 0) & ((n_signals == 0) | (sum_sq_proj > 0))
     glob_ll = jnp.where(bretthorst_valid & jnp.isfinite(bretthorst), bretthorst, -jnp.inf)
 
@@ -1746,8 +1976,9 @@ def plot_signal_space(title, path, fs, Qs, fs_unc, Qs_unc, core_edges=None, f_ra
 
     return
 
-def plot_time_series(title, path, t, d, signals=None, model=None):
-    """With signals, the model is refitted to d (amplitudes by least squares) unless model is given."""
+def plot_time_series(title, path, t, d, signals=None, model=None, transients=None):
+    """With signals, the model is refitted to d (amplitudes by least squares, with the filter transients
+    when given) unless model is given."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1755,7 +1986,7 @@ def plot_time_series(title, path, t, d, signals=None, model=None):
         fig, (ax, ax_resid) = plt.subplots(2, 1, figsize=(12, 8), sharex=True, gridspec_kw={"height_ratios": [2, 1]})
 
         if model is None:
-            model = get_model(t, d, signals)
+            model = get_model(t, d, signals, transients)
 
         ax.plot(t, d, color="black", label="Data")
         ax.plot(t, model, color="red", label="Model", alpha=0.7)
@@ -2036,7 +2267,7 @@ def draw_core_edges(ax, core_edges, label="Core band edges", filter_edges=None):
     ax.set_xlim(x_min, x_max)
     ax.legend()
 
-def plot_fourier_space(title, path, t, d, f_min, f_max, signals=None, edges_init=None, band_edges=None, core_edges=None, edges_label="Core band edges", filter_edges=None, model=None, amplitudes=None, phases=None):
+def plot_fourier_space(title, path, t, d, f_min, f_max, signals=None, edges_init=None, band_edges=None, core_edges=None, edges_label="Core band edges", filter_edges=None, model=None, amplitudes=None, phases=None, transients=None):
     """With signals, amplitudes are refitted to d unless model, amplitudes and phases (at t = 0, in the
     order of signals) are given."""
     path = Path(path)
@@ -2047,8 +2278,8 @@ def plot_fourier_space(title, path, t, d, f_min, f_max, signals=None, edges_init
 
     if signals is not None:
         if model is None or amplitudes is None or phases is None:
-            model = get_model(t, d, signals)
-            amplitudes, phases = get_phasor(t, d, signals)
+            model = get_model(t, d, signals, transients)
+            amplitudes, phases = get_phasor(t, d, signals, transients)
             fs, Qs = unpack_signals(signals)
         else:
             fs, Qs = unpack_signals(signals, sort=False)
@@ -2241,7 +2472,7 @@ def get_shift(x, y):
 
     return x_shift
 
-def get_band_edges(path, t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, subbands):
+def get_band_edges(path, t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, subbands, transients=None):
     bandwidth = (f_max - f_min) / subbands
     edges = np.empty(subbands + 1)
     edges_init = np.empty(subbands + 1)
@@ -2254,7 +2485,7 @@ def get_band_edges(path, t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, s
         f_edge_init = f_min + (i + 1) * bandwidth
         half_width = bandwidth / 4
 
-        f_space, Q_space, log_prob_space = grid_search(t, d, f_edge_init - half_width, f_edge_init + half_width, Q_min, Q_max, f_points, Q_points)
+        f_space, Q_space, log_prob_space = grid_search(t, d, f_edge_init - half_width, f_edge_init + half_width, Q_min, Q_max, f_points, Q_points, B=f_max - f_min, transients=transients)
 
         shifted = log_prob_space - np.min(log_prob_space)
         max_shifted = np.max(shifted)
@@ -2314,23 +2545,6 @@ def get_filter_time_constant(fs, f_min, f_max, order=DEFAULT_FILTER_ORDER):
     decay_rates = -np.log(np.abs(poles)) * fs
     return 1.0 / np.min(decay_rates)
 
-def get_ringing_envelope(sos, fs, time_constant):
-    """Ringing envelope of the forward-backward filter, sample by sample after an impulse.
-
-    Measured directly on sosfiltfilt (whose doubled poles decay like (1 + t/tau) exp(-t/tau),
-    slower than exp(-t/tau)): filter a unit impulse placed mid-way through 40 tau of zeros and
-    normalize |response| by its peak. Entry k is the largest |response| at any lag >= k samples,
-    so the envelope is monotone and "below a level from here on" is a single comparison.
-    -60 dB is reached after about 5-6 tau.
-    """
-    half_length = int(20 * time_constant * fs) + 1
-    impulse = np.zeros(2 * half_length + 1)
-    impulse[half_length] = 1.0
-    response = np.abs(sosfiltfilt(sos, impulse))
-    response /= response.max()
-    tail = response[half_length:]
-    return np.maximum.accumulate(tail[::-1])[::-1]
-
 def get_fit_band(filter_min, filter_max, fs, order=DEFAULT_FILTER_ORDER, fit_edge_gain=DEFAULT_FIT_EDGE_GAIN):
     """Fit band around a filter band: each side extends outward from the filter edge until the
     zero-phase (forward-backward) amplitude gain |H(f)|^2 falls to fit_edge_gain, solved per side by
@@ -2360,9 +2574,9 @@ def get_filter_gain(fs, Qs, filter_min, filter_max, sampling_rate, order=DEFAULT
     The signal is Im[A e^(i phi) e^(s t)] with s = -pi f / Q + 2 pi i f. sosfiltfilt runs H forward
     (input e^(s t)) and then backward (input e^(-s t) in reversed time), so in steady state the output
     is Im[G A e^(i phi) e^(s t)] with G = H(e^(s dt)) H(e^(-s dt)): amplitude times |G|, phase plus arg G.
-    For an undamped signal G = |H(f)|^2 and arg G = 0. Exact once the filter's own ringing has died
-    out, i.e. for modes that decay more slowly than the filter rings (checked to 0.2% for Q >= 150 and
-    ~1% at Q 80 at a core edge); a mode that decays faster than the filter rings has no exact gain.
+    For an undamped signal G = |H(f)|^2 and arg G = 0. This is the exact gain of the mode's own term: the
+    filter's transients are separate terms of the model (get_filter_transients), so the fitted amplitude
+    and phase are A |G| and phi + arg G for any Q.
     """
     fs = np.asarray(fs, dtype=float)
     Qs = np.asarray(Qs, dtype=float)
@@ -2443,44 +2657,34 @@ def get_decimation(sampling_rate, filter_min, filter_max, fit_max, order=DEFAULT
     k = max(1, int(np.floor(sampling_rate / (2.0 * nyquist))))
     return k, f_alias, 0.5 * sampling_rate / k
 
-def filter_data(t, d, f_min, f_max, order=DEFAULT_FILTER_ORDER, ringing_db=DEFAULT_RINGING_DB, max_trim_seconds=DEFAULT_MAX_TRIM_SECONDS, return_info=False):
-    """Zero-phase bandpass, then trim both ends.
+def filter_data(t, d, f_min, f_max, order=DEFAULT_FILTER_ORDER, trim_seconds=DEFAULT_TRIM_SECONDS, return_info=False):
+    """Zero-phase bandpass of the whole record, then drop its first trim_seconds (front only).
 
-    Trim = min(max_trim_seconds, max(MIN_TRIM_SECONDS, time for ringing to fall below ringing_db)).
-    With return_info, also returns a dict: trim (s), time constant (s), the ringing level left at
-    the trim (dB), and whether the cap was the binding limit.
+    The trim is physical (the rupture, clipped early samples, large early aftershocks), not a filter
+    setting: the filter's start-up and end transients are fitted exactly (get_filter_transients), so no
+    ringing is waited out and the end of the record is kept. Filtering runs before the trim, so the
+    trimmed samples only enter through the filter's state at the new start, which the transients absorb.
+    Returns (t, d) with t = 0 at the first kept sample; with return_info, also a dict with the trim (s),
+    the kept record's start on the raw clock (s) and the filter's slowest decay time (s).
     """
+    if trim_seconds < 0:
+        raise ValueError(f"trim_seconds must be >= 0, not {trim_seconds}.")
     fs = 1 / np.mean(np.diff(t))
     sos = butter(order, [f_min, f_max], btype="bandpass", fs=fs, output="sos")
     filtered_d = sosfiltfilt(sos, d)
 
-    time_constant = get_filter_time_constant(fs, f_min, f_max, order)
-    envelope = get_ringing_envelope(sos, fs, time_constant)
-    below = np.nonzero(envelope <= 10 ** (ringing_db / 20))[0]
-    ringing_seconds = below[0] / fs if len(below) else len(envelope) / fs
+    trim = int(np.ceil(trim_seconds * fs - 1e-9))
+    if trim >= len(t) - 2:
+        raise ValueError(f"trim_seconds = {trim_seconds:g} s leaves no record (the record is {(t[-1] - t[0]) / 3600:.1f} h long).")
 
-    trim_seconds = min(max_trim_seconds, max(MIN_TRIM_SECONDS, ringing_seconds))
-    trim = int(np.ceil(trim_seconds * fs))
-    level_at_trim = envelope[min(trim, len(envelope) - 1)]
-    ringing_left_db = 20 * np.log10(max(level_at_trim, 1e-300))
-
-    if 2 * trim >= len(t):
-        raise ValueError(
-            f"Filter {1000 * f_min:.3f}-{1000 * f_max:.3f} mHz needs {trim_seconds / 3600:.1f} h trimmed "
-            f"at each end (ringing to {ringing_db:.0f} dB), longer than half the "
-            f"{(t[-1] - t[0]) / 3600:.1f} h record. Widen the subband or raise ringing_db."
-        )
-
-    t_trimmed = t[trim:-trim]
-    result = (t_trimmed - t_trimmed[0], filtered_d[trim:-trim])
+    t_trimmed = t[trim:]
+    result = (t_trimmed - t_trimmed[0], filtered_d[trim:])
 
     if return_info:
         info = {
-            "trim_seconds": trim_seconds,
-            "start_seconds": float(t[trim] - t[0]),   # trimmed record's t = 0 on the raw clock
-            "time_constant": time_constant,
-            "ringing_left_db": ringing_left_db,
-            "capped": ringing_seconds > max_trim_seconds,
+            "trim_seconds": float(t[trim] - t[0]),
+            "start_seconds": float(t[trim] - t[0]),   # kept record's t = 0 on the raw clock
+            "time_constant": get_filter_time_constant(fs, f_min, f_max, order),
         }
         return result + (info,)
 
@@ -2488,7 +2692,7 @@ def filter_data(t, d, f_min, f_max, order=DEFAULT_FILTER_ORDER, ringing_db=DEFAU
 
 # Run -------------------------------------------------------------------------------------
 
-def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, path, min_novelty=0.0, prune=False, core=None, ringing_db=DEFAULT_RINGING_DB, max_trim_seconds=DEFAULT_MAX_TRIM_SECONDS, filter_band=None, filter_order=DEFAULT_FILTER_ORDER, max_condition=DEFAULT_MAX_CONDITION, model_error_db=DEFAULT_MODEL_ERROR_DB, sample_seconds=None, downsample=True, selection=DEFAULT_SELECTION):
+def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, path, min_novelty=0.0, prune=False, core=None, trim_seconds=DEFAULT_TRIM_SECONDS, filter_band=None, filter_order=DEFAULT_FILTER_ORDER, max_condition=DEFAULT_MAX_CONDITION, sample_seconds=None, downsample=True, selection=DEFAULT_SELECTION):
     """Fit one subband, using three nested frequency ranges.
 
     core = (core_min, core_max, closed_above): the true subband; only signals whose frequency lies
@@ -2499,11 +2703,13 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
     [f_min, f_max]: the fit band, the filter band plus padding. Signals are searched and fitted
         here: a damped sinusoid passes the filter with only its amplitude changed, so modes leaking
         in from beyond the filter edges are fitted at their true f and Q.
+    The filter's start-up and end transients are fitted alongside every model (get_filter_transients),
+    so the model of the filtered record is exact and only the physical front trim (trim_seconds) is dropped.
     """
     core_min, core_max, closed_above = core if core is not None else (f_min, f_max, True)
     filter_min, filter_max, core_edge_gain = filter_band if filter_band is not None else (core_min, core_max, 0.5)
 
-    t, d, filter_info = filter_data(t, d, filter_min, filter_max, order=filter_order, ringing_db=ringing_db, max_trim_seconds=max_trim_seconds, return_info=True)
+    t, d, filter_info = filter_data(t, d, filter_min, filter_max, order=filter_order, trim_seconds=trim_seconds, return_info=True)
     filter_rate = float(1 / np.mean(np.diff(t)))       # rate the filter ran at (its gain is defined there)
 
     # Downsample the filtered, trimmed record (see get_decimation). t keeps its origin (t = 0 at the
@@ -2512,6 +2718,8 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
     decimation, f_alias, nyquist = get_decimation(filter_rate, filter_min, filter_max, f_max, filter_order) if downsample else (1, float("nan"), 0.5 * filter_rate)
     if decimation > 1:
         t, d = t[::decimation], d[::decimation]
+    # The filter's transients on this colony's sample grid, fitted with every model.
+    transients = get_filter_transients(t, filter_min, filter_max, filter_rate, filter_order)
     core_edges = (core_min, core_max)
     filter_edges = (filter_min, filter_max)
 
@@ -2532,7 +2740,7 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
     signals = jnp.empty((0, 2))
     bounds = jnp.empty((0, 4))
 
-    log_prob, glob_ll, noise_variance, snr, k2, *_, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)
+    log_prob, glob_ll, noise_variance, snr, k2, *_, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)
     save_iteration_diagnostics(path / "diagnostic" / "tables", signals, noise_variance, snr, log_prob, glob_ll, bic, k2)
 
     # The s = 0 score is the first measured point: the selection score is assumed unimodal in the
@@ -2544,19 +2752,14 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
 
     start_time = perf_counter()
     tag = f"[{1000 * core_min:.3f}-{1000 * core_max:.3f} mHz]"
-    if filter_info["capped"]:
-        trim_note = f"capped at {max_trim_seconds / 3600:.0f} h; ringing left at {filter_info['ringing_left_db']:.0f} dB (target {ringing_db:.0f} dB)"
-    elif filter_info["trim_seconds"] <= MIN_TRIM_SECONDS:
-        trim_note = f"{MIN_TRIM_SECONDS / 3600:.0f} h minimum; ringing left at {filter_info['ringing_left_db']:.0f} dB"
-    else:
-        trim_note = f"ringing below {ringing_db:.0f} dB"
 
     print(
-        f"{tag} Starting... (selection by {score_name}; BIC at 0 signals: {float(bic):.2f}; Bretthorst {float(glob_ll):.2f}; max condition number {max_condition:g}; model error {model_error_db:g} dB)\n"
+        f"{tag} Starting... (selection by {score_name}; BIC at 0 signals: {float(bic):.2f}; Bretthorst {float(glob_ll):.2f}; max condition number {max_condition:g})\n"
         f"{tag} Bands: core {1000 * core_min:.3f}-{1000 * core_max:.3f} mHz; filter {1000 * filter_min:.3f}-{1000 * filter_max:.3f} mHz "
         f"(order {filter_order}, {core_edge_gain:.3f} of amplitude kept at the core edges); fit {1000 * f_min:.3f}-{1000 * f_max:.3f} mHz\n"
-        f"{tag} Filter time constant {filter_info['time_constant'] / 3600:.2f} h; trimmed {filter_info['trim_seconds'] / 3600:.1f} h "
-        f"at each end ({trim_note}); {t[-1] / 3600:.1f} h of record used\n"
+        f"{tag} Front trim {filter_info['trim_seconds'] / 3600:.2f} h (physical; none for the filter); {t[-1] / 3600:.1f} h of record used. "
+        f"Filter transients: {get_transient_count(transients)} functions fitted with every model (slowest filter decay {filter_info['time_constant'] / 3600:.2f} h), "
+        f"N = 2BT - K = {get_effective_samples(t, B, transients)}\n"
         f"{tag} Downsampled by {decimation} to {1000 * 0.5 * filter_rate / decimation:.3f} mHz Nyquist "
         f"({len(t)} samples; gain falls to {ALIAS_GAIN:g} at {1000 * f_alias:.3f} mHz, so aliases onto the fit band are below that)\n",
         flush=True,
@@ -2566,11 +2769,11 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
         iteration_start = perf_counter()
 
         if len(signals) > 0:
-            model = get_model(t, d, signals)
+            model = get_model(t, d, signals, transients)
             residual = d - model
 
         grid_start = perf_counter()
-        signal = grid_search_orchestrator(path, signals, t, residual, f_min, f_max, Q_min, Q_max, f_points, Q_points, cores, min_novelty, B)
+        signal = grid_search_orchestrator(path, signals, t, residual, f_min, f_max, Q_min, Q_max, f_points, Q_points, cores, min_novelty, B, transients)
         grid_elapsed = perf_counter() - grid_start
 
         if signal is None:
@@ -2589,17 +2792,20 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
 
         nuts_start = perf_counter()
         if refined:
-            signals, bounds = nuts(t, d, B, signals, bounds, warmup, sample, devices, tag=tag, sample_seconds=sample_seconds, model_error_db=model_error_db)
+            signals, bounds = nuts(t, d, B, signals, bounds, warmup, sample, devices, tag=tag, sample_seconds=sample_seconds, transients=transients)
         nuts_elapsed = perf_counter() - nuts_start
 
         # Linear dependence: once the newest signal is (numerically) a combination of the others, all
-        # resolvable signals are taken to be fitted. Discard this model and stop; the previous count is
-        # then the last checkpoint and is refined below if it has not been already.
+        # resolvable signals are taken to be fitted. This count is an invalid model: it is kept as the last
+        # checkpoint with score -inf (the right-hand anchor of the bisection, never selected) and is not
+        # refitted, and the greedy search stops.
         condition = get_basis_condition(t, signals)
         if condition > max_condition:
+            checkpoints[iteration] = (signals, bounds)
+            thumbprints.append((len(signals), float("-inf")))
             print(
                 f"{tag} Basis condition number {condition:.3g} exceeds {max_condition:g} at {len(signals)} signals "
-                f"(signal {len(signals)} is not linearly independent of the others); stopping greedy search at {len(signals) - 1} signals.\n",
+                f"(signal {len(signals)} is not linearly independent of the others): scored -inf, not refitted; stopping greedy search.\n",
                 flush=True,
             )
             break
@@ -2607,28 +2813,28 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
         if diagnostics == "full":
             checkpoints[iteration] = (signals, bounds)
 
-            log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)
+            log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)
 
             if refined:
                 thumbprints.append((len(signals), float(score)))
 
             save_iteration_diagnostics(path / "diagnostic" / "tables", signals, noise_variance, snr, log_prob, glob_ll, bic, k2)
             save_signal_diagnostics(path / "diagnostic" / "tables", fs, Qs, fs_unc, Qs_unc, amplitudes, phases, vif)
-            plot_time_series("Time Series", path / "diagnostic" / "time_series" /f"time_series_{len(signals)}.png", t, d, signals)
-            plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "diagnostic" / "fourier_space" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=core_edges, filter_edges=filter_edges)
+            plot_time_series("Time Series", path / "diagnostic" / "time_series" /f"time_series_{len(signals)}.png", t, d, signals, transients=transients)
+            plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "diagnostic" / "fourier_space" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=core_edges, filter_edges=filter_edges, transients=transients)
             plot_signal_space(f"f-Q Diagram {len(signals)} Signal Model", path / "diagnostic" / "signal_space" / f"signal_space_{len(signals)}.png", fs, Qs, fs_unc, Qs_unc, core_edges=core_edges, f_range=(f_min, f_max), filter_edges=filter_edges)
             plot_covariance(f"Parameter Correlation {len(signals)} Signal Model", path / "diagnostic" / "covariance" / f"covariance_{len(signals)}.png", signals, covariance, edges=core_edges)
         else:
             checkpoints[iteration] = (signals, bounds)
 
             if refined:
-                log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)
+                log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)
                 thumbprints.append((len(signals), float(score)))
 
                 save_iteration_diagnostics(path / "diagnostic" / "tables", signals, noise_variance, snr, log_prob, glob_ll, bic, k2)
                 save_signal_diagnostics(path / "diagnostic" / "tables", fs, Qs, fs_unc, Qs_unc, amplitudes, phases, vif)
-                plot_time_series("Time Series", path / "diagnostic" / "time_series" / f"time_series_{len(signals)}.png", t, d, signals)
-                plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "diagnostic" / "fourier_space" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=core_edges, filter_edges=filter_edges)
+                plot_time_series("Time Series", path / "diagnostic" / "time_series" / f"time_series_{len(signals)}.png", t, d, signals, transients=transients)
+                plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "diagnostic" / "fourier_space" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=core_edges, filter_edges=filter_edges, transients=transients)
                 plot_signal_space(f"f-Q Diagram {len(signals)} Signal Model", path / "diagnostic" / "signal_space" / f"signal_space_{len(signals)}.png", fs, Qs, fs_unc, Qs_unc, core_edges=core_edges, f_range=(f_min, f_max), filter_edges=filter_edges)
                 plot_covariance(f"Parameter Correlation {len(signals)} Signal Model", path / "diagnostic" / "covariance" / f"covariance_{len(signals)}.png", signals, covariance, edges=core_edges)
 
@@ -2659,7 +2865,7 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
 
     if not checkpoints:
         print(f"{tag} Colony found no resolvable signals.\n", flush=True)
-        noise_scale = get_posterior_variance(t, d, B, jnp.empty((0, 2)))
+        noise_scale = get_posterior_variance(t, d, B, jnp.empty((0, 2)), transients)
         colony_summary.update(selected=0, kept=0, glob_ll=zero_glob_ll, bic=zero_bic, noise_scale=noise_scale)
         return jnp.empty((0, 2)), jnp.empty((0, 4)), noise_scale, empty_marginal(colony_summary)
 
@@ -2669,11 +2875,12 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
 
     # If the greedy search stopped early (or depth is not a multiple of signal_step), the last
     # checkpoint was never refined. Refine and score it so the bisection has a right-hand anchor
-    # scored the same way as every other count (at the MAP).
+    # scored the same way as every other count (at the MAP). A count that exceeded the condition
+    # limit is already scored (-inf) and is not refitted.
     if last_count not in {int(count) for count, _ in thumbprints}:
         last_signals, last_bounds = checkpoint_by_count[last_count][0], checkpoint_by_count[last_count][1]
-        checkpoint_by_count[last_count] = nuts(t, d, B, last_signals, last_bounds, warmup, sample, devices, tag=tag, sample_seconds=sample_seconds, model_error_db=model_error_db)
-        last_score = float(get_statistics(t, d, B, checkpoint_by_count[last_count][0], f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)[-1])
+        checkpoint_by_count[last_count] = nuts(t, d, B, last_signals, last_bounds, warmup, sample, devices, tag=tag, sample_seconds=sample_seconds, transients=transients)
+        last_score = float(get_statistics(t, d, B, checkpoint_by_count[last_count][0], f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)[-1])
         print(f"{tag} Refined the last checkpoint: {score_name} at {last_count} signals: {last_score:.2f}\n", flush=True)
         thumbprints.append((last_count, last_score))
 
@@ -2708,11 +2915,11 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
         if not candidates:
             break
 
-        candidate_refits = nuts_orchestrator([checkpoint_by_count[count] for count in candidates], t, d, B, warmup, sample, devices, tag=tag, sample_seconds=sample_seconds, model_error_db=model_error_db)
+        candidate_refits = nuts_orchestrator([checkpoint_by_count[count] for count in candidates], t, d, B, warmup, sample, devices, tag=tag, sample_seconds=sample_seconds, transients=transients)
 
         for count, checkpoint in zip(candidates, candidate_refits):
             refined_checkpoints[count] = checkpoint
-            statistics = get_statistics(t, d, B, checkpoint[0], f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)
+            statistics = get_statistics(t, d, B, checkpoint[0], f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)
 
             log_prob, glob_ll, noise_variance, snr, k2 = statistics[:5]
             bic, score = statistics[-2], statistics[-1]
@@ -2727,27 +2934,27 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
 
     if best_count == 0:
         print(f"{tag} Colony completed in {perf_counter() - start_time:.2f} seconds with 0 signals\n", flush=True)
-        noise_scale = get_posterior_variance(t, d, B, signals)
+        noise_scale = get_posterior_variance(t, d, B, signals, transients)
         colony_summary.update(selected=0, kept=0, glob_ll=zero_glob_ll, bic=zero_bic, noise_scale=noise_scale)
         return signals, bounds, noise_scale, empty_marginal(colony_summary)
 
     if prune:
-        signals, bounds, removed = prune_signals(t, d, B, signals, bounds, f_min, f_max, Q_min, Q_max, max_condition, model_error_db, selection)
+        signals, bounds, removed = prune_signals(t, d, B, signals, bounds, f_min, f_max, Q_min, Q_max, max_condition, transients, selection)
         removed_lines = "".join(f"\n{tag}   removed f={f_removed:.6e} Hz, Q={Q_removed:.2f}" for f_removed, Q_removed in removed)
         print(f"{tag} Pruning removed {len(removed)} signal(s); {len(signals)} remain.{removed_lines}\n", flush=True)
 
-    log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)
-    model = get_model(t, d, signals)
+    log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)
+    model = get_model(t, d, signals, transients)
 
     save_signal_diagnostics(path / "result", fs, Qs, fs_unc, Qs_unc, amplitudes, phases, vif)
-    plot_time_series("Time Series", path / "result" / f"time_series_{len(signals)}.png", t, d, signals)
-    plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "result" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=core_edges, filter_edges=filter_edges)
+    plot_time_series("Time Series", path / "result" / f"time_series_{len(signals)}.png", t, d, signals, model=model)
+    plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "result" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=core_edges, filter_edges=filter_edges, transients=transients)
     plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "result" / f"fourier_space_{len(signals)}_model.png", t, model, f_min, f_max, core_edges=core_edges, filter_edges=filter_edges)
     plot_signal_space(f"f-Q Diagram {len(signals)} Signal Model", path / "result" / f"signal_space_{len(signals)}.png", fs, Qs, fs_unc, Qs_unc, core_edges=core_edges, f_range=(f_min, f_max), filter_edges=filter_edges)
     plot_covariance(f"Parameter Correlation {len(signals)} Signal Model", path / "result" / f"covariance_{len(signals)}.png", signals, covariance, edges=core_edges)
 
     final_elapsed = perf_counter() - final_start
-    posterior_variance = get_posterior_variance(t, d, B, signals)
+    posterior_variance = get_posterior_variance(t, d, B, signals, transients)
 
     # Ownership: keep only signals whose frequency lies in this colony's core band.
     fs_all = np.asarray(signals)[:, 0]
@@ -2776,30 +2983,30 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
 
     return core_signals, core_bounds, posterior_variance, marginal
 
-def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, subbands, path, min_novelty=0.0, prune=False, fit_edge_gain=DEFAULT_FIT_EDGE_GAIN, ringing_db=DEFAULT_RINGING_DB, max_trim_hours=DEFAULT_MAX_TRIM_SECONDS / 3600, filter_order=DEFAULT_FILTER_ORDER, core_gain=DEFAULT_CORE_GAIN, max_condition=DEFAULT_MAX_CONDITION, model_error_db=DEFAULT_MODEL_ERROR_DB, sample_seconds=None, downsample=True, selection=DEFAULT_SELECTION, channel=None, data_root=None):
+def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, subbands, path, min_novelty=0.0, prune=False, fit_edge_gain=DEFAULT_FIT_EDGE_GAIN, trim_seconds=DEFAULT_TRIM_SECONDS, filter_order=DEFAULT_FILTER_ORDER, core_gain=DEFAULT_CORE_GAIN, max_condition=DEFAULT_MAX_CONDITION, sample_seconds=None, downsample=True, selection=DEFAULT_SELECTION, channel=None, data_root=None):
     start_time = perf_counter()
     t_raw, d_raw = load_data(type, event, network, station, channel, root=data_root)
-    max_trim_seconds = max_trim_hours * 3600
     # The full band is filtered like a colony: widened so the band edges keep >= core_gain of the amplitude.
     sampling_rate = 1 / np.mean(np.diff(t_raw))
     full_filter_min, full_filter_max, full_edge_gain = get_filter_band(f_min, f_max, sampling_rate, filter_order, core_gain)
-    t, d, full_filter_info = filter_data(t_raw, d_raw, full_filter_min, full_filter_max, order=filter_order, ringing_db=ringing_db, max_trim_seconds=max_trim_seconds, return_info=True)
+    t, d, full_filter_info = filter_data(t_raw, d_raw, full_filter_min, full_filter_max, order=filter_order, trim_seconds=trim_seconds, return_info=True)
     full_start_hours = full_filter_info["start_seconds"] / 3600
     B = full_filter_max - full_filter_min
+    transients = get_filter_transients(t, full_filter_min, full_filter_max, sampling_rate, filter_order)   # full-band filter
     print(
         f"Full band {1000 * f_min:.3f}-{1000 * f_max:.3f} mHz; filter {1000 * full_filter_min:.3f}-{1000 * full_filter_max:.3f} mHz "
-        f"(order {filter_order}, {full_edge_gain:.3f} of amplitude kept at the band edges)\n",
+        f"(order {filter_order}, {full_edge_gain:.3f} of amplitude kept at the band edges); front trim {full_filter_info['trim_seconds'] / 3600:.2f} h\n",
         flush=True,
     )
 
-    edges_init, band_edges = get_band_edges(path, t, d, f_min, f_max, Q_min, Q_max, 100, 100, subbands)
+    edges_init, band_edges = get_band_edges(path, t, d, f_min, f_max, Q_min, Q_max, 100, 100, subbands, transients)
     plot_fourier_space("Fourier Space", path / "fourier_space.png", t, d, f_min, f_max, edges_init=edges_init, band_edges=band_edges)
     plot_filter_responses(path / "filter_response.png", band_edges, f_min, f_max, sampling_rate, filter_order, core_gain, fit_edge_gain)
     plot_time_series("Time Series", path / "time_series.png", t, d)
 
     numpyro.set_host_device_count(devices)
 
-    signals, bounds, subband_variances, marginals = colony_orchestrator(path, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, min_novelty, prune, fit_edge_gain, ringing_db, max_trim_seconds, filter_order, core_gain, max_condition, model_error_db, sample_seconds, downsample, selection)
+    signals, bounds, subband_variances, marginals = colony_orchestrator(path, t_raw, d_raw, band_edges, Q_min, Q_max, f_points, Q_points, f_margin, log_Q_margin, depth, warmup, sample, devices, cores, diagnostics, signal_step, min_novelty, prune, fit_edge_gain, trim_seconds, filter_order, core_gain, max_condition, sample_seconds, downsample, selection)
 
     signals = jnp.asarray(signals).reshape(-1, 2)
 
@@ -2843,8 +3050,11 @@ def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_p
     padding_Qs = np.concatenate([np.asarray(colony_marginal.get("padding_Qs", []), dtype=float) for colony_marginal in marginals])
     outside = (padding_fs < f_min) | (padding_fs > f_max)
     n_marginal = len(marginal["fs"])
+    # The full-band filter's transients on this grid are fitted alongside, like the padding signals.
+    marginal_transients = get_filter_transients(t_marginal, full_filter_min, full_filter_max, sampling_rate, filter_order)
     model, d_marginal, fitted_amplitudes, fitted_phases = get_linear_fit(
-        t_marginal, d_marginal, np.concatenate((marginal["fs"], padding_fs[outside])), np.concatenate((marginal["Qs"], padding_Qs[outside])), band=(f_min, f_max))
+        t_marginal, d_marginal, np.concatenate((marginal["fs"], padding_fs[outside])), np.concatenate((marginal["Qs"], padding_Qs[outside])), band=(f_min, f_max),
+        extra_basis=np.asarray(marginal_transients.basis).T)
     fitted_amplitudes, fitted_phases = fitted_amplitudes[:n_marginal], fitted_phases[:n_marginal]
     full_gain = get_filter_gain(marginal["fs"], marginal["Qs"], full_filter_min, full_filter_max, sampling_rate, filter_order)
     marginal["amplitudes"] = fitted_amplitudes / np.abs(full_gain)
@@ -2852,7 +3062,7 @@ def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_p
     residual_fraction = float(np.sqrt(np.mean((d_marginal - model) ** 2) / np.mean(d_marginal ** 2)))
     print(f"Marginal amplitudes and phases refitted jointly on the full-band data from {reference_hours:.2f} h "
           f"({len(t_marginal)} samples, downsampled by {full_decimation}; data and model restricted to {1000 * f_min:.3f}-{1000 * f_max:.3f} mHz; "
-          f"{int(outside.sum())} padding signals past the band edges fitted as nuisance terms); "
+          f"{int(outside.sum())} padding signals past the band edges and {get_transient_count(marginal_transients)} filter-transient functions fitted as nuisance terms); "
           f"residual rms {100 * residual_fraction:.2f}% of the data rms.\n", flush=True)
 
     save_signal_diagnostics(path / "marginal_result", marginal["fs"], marginal["Qs"], marginal["fs_unc"], marginal["Qs_unc"], marginal["amplitudes"], marginal["phases"], marginal["vif"], extra_columns={"Subband": marginal["subband"], "Reference Time (h)": np.full(len(marginal["fs"]), reference_hours), "Filter Gain": np.abs(full_gain), "Colony Amplitude": colony_amplitudes, "Colony Phase (rad)": colony_phases})
@@ -2886,7 +3096,7 @@ def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_p
     print(f"[joint] Starting NUTS at t={perf_counter() - start_time:.2f}s (warmup={warmup}, sample={sample}, chains=1)\n", flush=True)
     nuts_start = perf_counter()
     try:
-        nuts_result, bounds, nuts_diagnostics = nuts(t, d, B, signals, bounds, warmup, sample, 1, return_diagnostics=True, tag="[joint]", sample_seconds=sample_seconds, model_error_db=model_error_db)
+        nuts_result, bounds, nuts_diagnostics = nuts(t, d, B, signals, bounds, warmup, sample, 1, return_diagnostics=True, tag="[joint]", sample_seconds=sample_seconds, transients=transients)
 
         # JAX may dispatch work asynchronously; wait before stopping the timer.
         nuts_result = jax.tree_util.tree_map(
@@ -2913,18 +3123,19 @@ def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_p
 
     signals = nuts_result
 
-    log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, model_error_db=model_error_db, selection=selection)
-    model = get_model(t, d, signals)
-    full_variance = get_posterior_variance(t, d, B, signals)
+    log_prob, glob_ll, noise_variance, snr, k2, fs, Qs, fs_unc, Qs_unc, amplitudes, phases, covariance, vif, bic, score = get_statistics(t, d, B, signals, f_min, f_max, Q_min, Q_max, max_condition=max_condition, transients=transients, selection=selection)
+    model = get_model(t, d, signals, transients)
+    full_variance = get_posterior_variance(t, d, B, signals, transients)
     covariance, signal_scale, subband_index = get_subband_scaled_covariance(signals, covariance, band_edges, subband_variances, full_variance)
 
     save_iteration_diagnostics(path / "joint_result", signals, noise_variance, snr, log_prob, glob_ll, bic, k2)
     save_signal_diagnostics(path / "joint_result", fs, Qs, fs_unc * signal_scale, Qs_unc * signal_scale, amplitudes, phases, vif)
     save_joint_uncertainties(path / "joint_result", fs, Qs, fs_unc, Qs_unc, signal_scale, subband_index)
-    save_nuts_diagnostics(path / "joint_result", nuts_diagnostics, fs_unc, Qs_unc)
-    print_nuts_diagnostics(nuts_diagnostics, tag="[joint]")
-    plot_time_series("Time Series", path / "joint_result" / f"time_series_{len(signals)}.png", t, d, signals)
-    plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "joint_result" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=band_edges, edges_label="Subband boundaries")
+    if nuts_diagnostics is not None:                            # None with REFINE_MODE = "map" (no sampling)
+        save_nuts_diagnostics(path / "joint_result", nuts_diagnostics, fs_unc, Qs_unc)
+        print_nuts_diagnostics(nuts_diagnostics, tag="[joint]")
+    plot_time_series("Time Series", path / "joint_result" / f"time_series_{len(signals)}.png", t, d, signals, model=model)
+    plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "joint_result" / f"fourier_space_{len(signals)}.png", t, d, f_min, f_max, signals, core_edges=band_edges, edges_label="Subband boundaries", transients=transients)
     plot_fourier_space(f"Fourier Space {len(signals)} Signal Model", path / "joint_result" / f"fourier_space_{len(signals)}_model.png", t, model, f_min, f_max, core_edges=band_edges, edges_label="Subband boundaries")
     plot_signal_space(f"f-Q Diagram {len(signals)} Signal Model", path / "joint_result" / f"signal_space_{len(signals)}.png", fs, Qs, fs_unc * signal_scale, Qs_unc * signal_scale, core_edges=band_edges, f_range=(f_min, f_max), edges_label="Subband boundaries")
     plot_covariance(f"Parameter Correlation {len(signals)} Signal Model", path / "joint_result" / f"covariance_{len(signals)}.png", signals, covariance, edges=band_edges)
@@ -2934,6 +3145,7 @@ def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_p
     return
 
 DATASET_KEYS = ("type", "event", "network", "station", "channel")
+OBSOLETE_CONFIG_KEYS = ("ringing_db", "max_trim_hours", "model_error_db")
 
 def parse_arguments():
     """Command line: the dataset (type, event, network, station, optional channel) and the config file.
@@ -2949,15 +3161,28 @@ def parse_arguments():
     parser.add_argument("--channel", help="channel code, e.g. LHZ (optional; part of the data file name when given)")
     parser.add_argument("--config", default="config.toml", help="method settings (default: config.toml)")
     parser.add_argument("--output-dir", default=None, help=f"directory in which the run directory is created (default: runs/ in the enclosing {REPOSITORY_NAME} directory)")
+    parser.add_argument("--refine-mode", choices=("nuts+map", "map", "nuts"), default=None,
+                        help="refinement at each checkpoint (default: the BATS_REFINE_MODE environment variable, else nuts+map)")
     parser.add_argument("--data-root", default=None, help=f"directory holding <type>/<event>/ (default: the enclosing {REPOSITORY_NAME} directory)")
     return parser.parse_args()
 
 if __name__ == "__main__":
     arguments = parse_arguments()
+    if arguments.refine_mode is not None:
+        # Set for this process and for every worker it spawns (they re-import this module).
+        os.environ["BATS_REFINE_MODE"] = arguments.refine_mode
+        REFINE_MODE = arguments.refine_mode
     config_file = Path(arguments.config)
 
     with config_file.open("rb") as f:
         config = tomllib.load(f)
+
+    obsolete = [key for key in OBSOLETE_CONFIG_KEYS if key in config]
+    if obsolete:
+        print(f"Ignoring obsolete config key(s) {', '.join(obsolete)}: the filter transients are now modelled exactly, "
+              f"so there is no filter trim or model-error floor. Set trim_seconds (front only, physical) instead.", flush=True)
+    if "trim_seconds" not in config:
+        print(f"No trim_seconds in {config_file}; using {DEFAULT_TRIM_SECONDS:g} s (no front trim).", flush=True)
 
     dataset = {key: getattr(arguments, key) if getattr(arguments, key) is not None else config.get(key) for key in DATASET_KEYS}
     missing = [key for key in DATASET_KEYS[:4] if dataset[key] is None]
@@ -2969,13 +3194,14 @@ if __name__ == "__main__":
     job = os.environ.get("SLURM_ARRAY_JOB_ID", os.environ.get("SLURM_JOB_ID"))
     task = os.environ.get("SLURM_ARRAY_TASK_ID")
     suffix = f"_{job}" + (f"_{task}" if task is not None else "") if job else ""
-    name = "dracula_" + "_".join(parts) + f"_{timestamp}{suffix}"
+    name = "dracula_" + "_".join(parts) + f"_{REFINE_MODE.replace('+', '_')}_{timestamp}{suffix}"
     output_dir = Path(arguments.output_dir) if arguments.output_dir is not None else get_repository_root() / "runs"
     path = output_dir.resolve() / name
     path.mkdir(parents=True, exist_ok=True)
 
     shutil.copyfile(config_file, path / "config.txt")
     with (path / "config.txt").open("a") as f:
+        f.write(f"\n# Refinement (BATS_REFINE_MODE / --refine-mode)\nrefine_mode = \"{REFINE_MODE}\"\n")
         f.write("\n# Dataset (command line)\n" + "".join(f"{key} = {dataset[key]!r}\n".replace("'", '"') for key in DATASET_KEYS if dataset[key] is not None))
     shutil.copyfile(Path(__file__).resolve(), path / "bats_used.py")     # the exact code that produced this run
 
@@ -3012,12 +3238,10 @@ if __name__ == "__main__":
         min_novelty=config.get("min_novelty", 0.1),
         prune=config.get("prune", True),
         fit_edge_gain=config.get("fit_edge_gain", DEFAULT_FIT_EDGE_GAIN),
-        ringing_db=config.get("ringing_db", DEFAULT_RINGING_DB),
-        max_trim_hours=config.get("max_trim_hours", DEFAULT_MAX_TRIM_SECONDS / 3600),
+        trim_seconds=float(config.get("trim_seconds", DEFAULT_TRIM_SECONDS)),
         filter_order=config.get("filter_order", DEFAULT_FILTER_ORDER),
         core_gain=config.get("core_gain", DEFAULT_CORE_GAIN),
         max_condition=config.get("max_condition", DEFAULT_MAX_CONDITION),
-        model_error_db=config.get("model_error_db", DEFAULT_MODEL_ERROR_DB),
         sample_seconds=config.get("sample_seconds", None),
         downsample=config.get("downsample", True),
         selection=config.get("selection", DEFAULT_SELECTION),

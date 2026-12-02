@@ -9,17 +9,17 @@ Q_max = 10000
 f_points = 3000
 Q_points = 100
 f_margin = 0.01
-log_Q_margin = 8.0  
+log_Q_margin = 8.0
 depth = 96
 
 warmup = 200
 sample = 400
 
-devices = 24
+devices = 48
 cores = 96
 diagnostics = "partial"
 signal_step = 8
-subbands = 12
+subbands = 24
 
 min_novelty = 0.05
 prune = true
@@ -27,10 +27,12 @@ prune = true
 filter_order = 8
 core_gain = 0.99
 fit_edge_gain = 0.002
-model_error_db = -55.0
 
-ringing_db = -60.0
-max_trim_hours = 10
+# Front trim (seconds), physical only: drop the rupture, clipped or nonlinear early samples and large
+# early aftershocks before the record is a sum of freely decaying modes. The filter needs no trim (its
+# start-up and end transients are fitted exactly), and the end of the record is always kept.
+trim_seconds = 3600.0
+
 max_condition = 100.0
 
 sample_seconds = 240
