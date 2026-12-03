@@ -237,7 +237,8 @@ def get_transient_count(transients):
 
 def get_effective_samples(t, B, transients=None):
     """Effective number of independent samples of the band-limited record, N = 2BT, less the K
-    transient directions fitted with free amplitudes (the signals are fitted in what remains)."""
+    transient directions fitted with free amplitudes (the signals are fitted in what remains). B is the
+    filter's statistical bandwidth B_eff (get_statistical_bandwidth) in the pipeline."""
     return int(2 * t[-1] * B) - get_transient_count(transients)
 
 def remove_transients(d, transients):
@@ -1329,33 +1330,16 @@ def get_parameter_model(t, start_hours, reference_hours, fs, Qs, amplitudes, pha
         model += amplitude * np.exp(-np.pi * f * t / Q) * np.sin(2.0 * np.pi * f * t + phase)
     return model, amplitudes_0, phases_0
 
-MARGINAL_TAPER_HZ = 2e-5   # width of the cosine roll-off inside each edge of the marginal band mask
 
-def get_band_mask(n, sample_spacing, band_min, band_max, taper=MARGINAL_TAPER_HZ):
-    """Real FFT mask: 1 on [band_min + taper, band_max - taper], cosine roll-off to 0 at band_min and
-    band_max, 0 outside. The roll-off lies inside the band, so nothing outside it passes."""
-    frequencies = np.fft.rfftfreq(n, sample_spacing)
-    mask = np.zeros_like(frequencies)
-    inside = (frequencies > band_min) & (frequencies < band_max)
-    mask[inside] = 1.0
-    low = inside & (frequencies < band_min + taper)
-    high = inside & (frequencies > band_max - taper)
-    mask[low] = np.sin(0.5 * np.pi * (frequencies[low] - band_min) / taper) ** 2
-    mask[high] = np.sin(0.5 * np.pi * (band_max - frequencies[high]) / taper) ** 2
-    return mask
+def get_linear_fit(t, d, fs, Qs, extra_basis=None, rank_tolerance=1e-12):
+    """Amplitudes and phases of fixed (f, Q) by linear least squares on (t, d), with extra_basis (k, n)
+    (e.g. the filter transients and nuisance signals) fitted alongside.
 
-def get_linear_fit(t, d, fs, Qs, band=None, extra_basis=None):
-    """Amplitudes and phases of fixed (f, Q) by linear least squares on (t, d).
-
-    With band = (f_min, f_max), the same linear operator W (a real-FFT band mask, get_band_mask) is
-    applied to the data and to every basis function before the fit: W d ~ sum_j beta_j W g_j. The
-    comparison is then like for like and only covers [f_min, f_max]: energy outside it (modes past
-    the outermost cores, which no colony owns) is removed from the data and the model alike, and
-    W g_j is fitted with the coefficient of the unmasked g_j, so the amplitudes are unaffected by W.
-    Householder QR, as in get_statistics. Returns (model, data, amplitudes, phases): the model and
-    data as compared (masked when band is given), and A, phi of A exp(-pi f t / Q) sin(2 pi f t + phi)
-    at t = 0 of the record. extra_basis: (k, n) further functions fitted alongside (e.g. the filter
-    transients), masked like the rest; their coefficients are not returned.
+    The columns are scaled to unit norm and solved by SVD, discarding directions whose singular value is
+    below rank_tolerance times the largest (minimum-norm solution), so near-duplicate signals (the same
+    line reported by two subbands) share an amplitude instead of blowing up. Returns (model, amplitudes,
+    phases): the fitted model on t (including the extra_basis part), and A, phi of
+    A exp(-pi f t / Q) sin(2 pi f t + phi) at t = 0 of the record.
     """
     t = np.asarray(t, dtype=float)
     d = np.asarray(d, dtype=float)
@@ -1365,18 +1349,47 @@ def get_linear_fit(t, d, fs, Qs, band=None, extra_basis=None):
     G = np.asarray(jnp.concatenate((jnp.real(E), jnp.imag(E))))   # (m, n): [cos * decay; sin * decay]
     if extra_basis is not None:
         G = np.concatenate((G, np.asarray(extra_basis, dtype=float)))
-    if band is not None:
-        mask = get_band_mask(len(t), t[1] - t[0], *band)
-        d = np.fft.irfft(np.fft.rfft(d) * mask, n=len(t))
-        G = np.fft.irfft(np.fft.rfft(G, axis=1) * mask, n=len(t), axis=1)
-    U, R = jnp.linalg.qr(jnp.asarray(G.T), mode="reduced")
-    Ud = U.T @ jnp.asarray(d)
-    beta = solve_triangular(R, Ud, lower=False)
+    norms = np.sqrt(np.sum(G ** 2, axis=1))
+    norms = np.where(norms > 0, norms, 1.0)
+    coefficients, *_ = np.linalg.lstsq((G / norms[:, None]).T, d, rcond=rank_tolerance)
+    beta = coefficients / norms
     k = fs.shape[0]
     cosine_coefficients, sine_coefficients = beta[:k], beta[k:2 * k]    # any extra_basis coefficients follow
-    amplitudes = jnp.sqrt(cosine_coefficients ** 2 + sine_coefficients ** 2)
-    phases = jnp.atan2(cosine_coefficients, sine_coefficients)
-    return np.asarray(U @ Ud), d, np.asarray(amplitudes), np.asarray(phases)
+    amplitudes = np.sqrt(cosine_coefficients ** 2 + sine_coefficients ** 2)
+    phases = np.arctan2(cosine_coefficients, sine_coefficients)
+    return G.T @ beta, amplitudes, phases
+
+def get_filter_bank(t_raw, d_raw, band_edges, sampling_rate, order=DEFAULT_FILTER_ORDER, core_gain=DEFAULT_CORE_GAIN, fit_edge_gain=DEFAULT_FIT_EDGE_GAIN, trim_seconds=DEFAULT_TRIM_SECONDS, downsample=True):
+    """The record seen through the colonies' own filters, summed: the data of the marginal refit.
+
+    Each colony filters the raw record with its own zero-phase bandpass (filter_data) and fits it
+    exactly (its signals, its padding signals and its filter's transients). The sum of those filtered
+    records is the record through the filter bank H_bank = sum_c H_c: still linear and time-invariant,
+    so it is modelled exactly by the same pieces: each signal times the bank's complex gain (the sum of
+    the colonies' gains, absorbed by its amplitude and phase), plus the union of the colonies' transient
+    functions. Beyond the outermost cores the bank rolls off as steeply as the outer colonies' filters,
+    whose fit bands (and padding signals) cover everything it passes, unlike a single wide bandpass.
+    Returns (t, d, filter_bands, transient_basis): t from the front trim on (t = 0 there), downsampled
+    for the top colony's fit band; filter_bands [(filter_min, filter_max), ...]; transient_basis (n, K)
+    with the transients of every colony's filter on that grid (K = 32 per colony for order 8).
+    """
+    filter_bands, d_bank, t_bank = [], None, None
+    for core_min, core_max in zip(band_edges[:-1], band_edges[1:]):
+        filter_min, filter_max, _ = get_filter_band(float(core_min), float(core_max), sampling_rate, order, core_gain)
+        filter_bands.append((filter_min, filter_max))
+        t_c, d_c = filter_data(t_raw, d_raw, filter_min, filter_max, order=order, trim_seconds=trim_seconds)
+        t_bank, d_bank = t_c, (d_c if d_bank is None else d_bank + d_c)
+    top_min, top_max = filter_bands[-1]
+    top_fit_max = get_fit_band(top_min, top_max, sampling_rate, order, fit_edge_gain)[1]
+    decimation = get_decimation(sampling_rate, top_min, top_max, top_fit_max, order)[0] if downsample else 1
+    t_bank, d_bank = t_bank[::decimation], d_bank[::decimation]
+    transient_basis = np.concatenate([np.asarray(get_filter_transients(t_bank, filter_min, filter_max, sampling_rate, order).basis) for filter_min, filter_max in filter_bands], axis=1)
+    return t_bank, d_bank, filter_bands, transient_basis
+
+def get_filter_bank_gain(fs, Qs, filter_bands, sampling_rate, order=DEFAULT_FILTER_ORDER):
+    """Complex gain of the summed filter bank (get_filter_bank) on each damped sinusoid: the sum of the
+    colonies' zero-phase gains (get_filter_gain)."""
+    return sum(get_filter_gain(fs, Qs, filter_min, filter_max, sampling_rate, order) for filter_min, filter_max in filter_bands)
 
 # Evaluation (minor) ----------------------------------------------------------------------
 
@@ -1897,7 +1910,8 @@ def save_subband_summary(path, summaries):
         ("Subband", "subband"), ("Core Min (Hz)", "core_min"), ("Core Max (Hz)", "core_max"),
         ("Filter Min (Hz)", "filter_min"), ("Filter Max (Hz)", "filter_max"), ("Fit Min (Hz)", "fit_min"), ("Fit Max (Hz)", "fit_max"),
         ("Amplitude Kept at Core Edges", "core_edge_gain"), ("Trim (h)", "trim_hours"), ("Record Start (h)", "start_hours"),
-        ("Reference Time (h)", "reference_hours"), ("Selected Signals", "selected"),
+        ("Reference Time (h)", "reference_hours"), ("Statistical Bandwidth B_eff (Hz)", "bandwidth"),
+        ("Effective Samples N", "effective_samples"), ("Selected Signals", "selected"),
         ("Kept Signals", "kept"), ("Global Likelihood (Bretthorst)", "glob_ll"), ("BIC", "bic"),
         ("Noise Scale v", "noise_scale"),
     ]
@@ -2545,6 +2559,27 @@ def get_filter_time_constant(fs, f_min, f_max, order=DEFAULT_FILTER_ORDER):
     decay_rates = -np.log(np.abs(poles)) * fs
     return 1.0 / np.min(decay_rates)
 
+def get_statistical_bandwidth(filter_min, filter_max, filter_rate, order=DEFAULT_FILTER_ORDER):
+    """Statistical bandwidth B_eff (Hz) of the zero-phase bandpass (filter_data), for N = 2 T B_eff.
+
+    White noise through sosfiltfilt has power spectrum proportional to S(f) = |H(f)|^4 (forward and
+    backward pass). The sum of squares of that filtered noise over a record of length T has the mean and
+    variance of a chi-square with 2 T B_eff degrees of freedom (Satterthwaite moment matching), where
+        B_eff = (integral S df)^2 / integral S^2 df   over [0, Nyquist].
+    It replaces the filter's -6 dB width filter_max - filter_min, which needs a choice of edges; for the
+    order-8 Butterworth used here the two agree to about 0.5%. Assumes the noise entering the filter is
+    white across the band (the locally-white approximation) and T much longer than the filter's memory.
+    Integrated by the trapezoid rule on a grid resolving the band (>= 400 points per filter width).
+    """
+    nyquist = 0.5 * filter_rate
+    width = filter_max - filter_min
+    sos = butter(order, [filter_min, filter_max], btype="bandpass", fs=filter_rate, output="sos")
+    frequencies = np.linspace(0.0, nyquist, max(200_001, int(400 * nyquist / width) + 1))
+    _, response = sosfreqz(sos, worN=frequencies, fs=filter_rate)
+    power = np.abs(response) ** 4
+    integrate = getattr(np, "trapezoid", None) or np.trapz              # np.trapz before NumPy 2.0
+    return float(integrate(power, frequencies) ** 2 / integrate(power ** 2, frequencies))
+
 def get_fit_band(filter_min, filter_max, fs, order=DEFAULT_FILTER_ORDER, fit_edge_gain=DEFAULT_FIT_EDGE_GAIN):
     """Fit band around a filter band: each side extends outward from the filter edge until the
     zero-phase (forward-backward) amplitude gain |H(f)|^2 falls to fit_edge_gain, solved per side by
@@ -2699,7 +2734,8 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
         in it are returned. None = keep everything in the fit band.
     filter_band = (filter_min, filter_max, core_edge_gain): the band the data are filtered to, wide
         enough that the zero-phase filter keeps >= core_gain of a signal's amplitude at the core
-        edges. It sets B (N = 2BT), because it is the band the noise passes through. None = the core.
+        edges. Its statistical bandwidth sets B (N = 2 T B_eff - K), because it is the band the noise
+        passes through. None = the core.
     [f_min, f_max]: the fit band, the filter band plus padding. Signals are searched and fitted
         here: a damped sinusoid passes the filter with only its amplitude changed, so modes leaking
         in from beyond the filter edges are fitted at their true f and Q.
@@ -2723,12 +2759,12 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
     core_edges = (core_min, core_max)
     filter_edges = (filter_min, filter_max)
 
-    B = filter_max - filter_min
+    B = get_statistical_bandwidth(filter_min, filter_max, filter_rate, filter_order)   # B_eff: sets N = 2 T B_eff - K
     colony_summary = {
         "core_min": core_min, "core_max": core_max, "filter_min": filter_min, "filter_max": filter_max,
         "fit_min": f_min, "fit_max": f_max, "core_edge_gain": core_edge_gain, "trim_hours": filter_info["trim_seconds"] / 3600,
         "start_hours": filter_info["start_seconds"] / 3600, "sampling_rate": filter_rate, "filter_order": filter_order,
-        "decimation": decimation,
+        "decimation": decimation, "bandwidth": B, "effective_samples": get_effective_samples(t, B, transients),
     }
 
     initial_plot(path, t, d, f_min, f_max, core_edges, filter_edges)
@@ -2759,7 +2795,7 @@ def colony(t, d, f_min, f_max, Q_min, Q_max, f_points, Q_points, f_margin, log_Q
         f"(order {filter_order}, {core_edge_gain:.3f} of amplitude kept at the core edges); fit {1000 * f_min:.3f}-{1000 * f_max:.3f} mHz\n"
         f"{tag} Front trim {filter_info['trim_seconds'] / 3600:.2f} h (physical; none for the filter); {t[-1] / 3600:.1f} h of record used. "
         f"Filter transients: {get_transient_count(transients)} functions fitted with every model (slowest filter decay {filter_info['time_constant'] / 3600:.2f} h), "
-        f"N = 2BT - K = {get_effective_samples(t, B, transients)}\n"
+        f"B_eff {1e6 * B:.1f} uHz (filter -6 dB width {1e6 * (filter_max - filter_min):.1f} uHz); N = 2 T B_eff - K = {get_effective_samples(t, B, transients)}\n"
         f"{tag} Downsampled by {decimation} to {1000 * 0.5 * filter_rate / decimation:.3f} mHz Nyquist "
         f"({len(t)} samples; gain falls to {ALIAS_GAIN:g} at {1000 * f_alias:.3f} mHz, so aliases onto the fit band are below that)\n",
         flush=True,
@@ -2991,7 +3027,7 @@ def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_p
     full_filter_min, full_filter_max, full_edge_gain = get_filter_band(f_min, f_max, sampling_rate, filter_order, core_gain)
     t, d, full_filter_info = filter_data(t_raw, d_raw, full_filter_min, full_filter_max, order=filter_order, trim_seconds=trim_seconds, return_info=True)
     full_start_hours = full_filter_info["start_seconds"] / 3600
-    B = full_filter_max - full_filter_min
+    B = get_statistical_bandwidth(full_filter_min, full_filter_max, sampling_rate, filter_order)   # B_eff of the full-band filter
     transients = get_filter_transients(t, full_filter_min, full_filter_max, sampling_rate, filter_order)   # full-band filter
     print(
         f"Full band {1000 * f_min:.3f}-{1000 * f_max:.3f} mHz; filter {1000 * full_filter_min:.3f}-{1000 * full_filter_max:.3f} mHz "
@@ -3023,46 +3059,39 @@ def run(type, event, network, station, f_min, f_max, Q_min, Q_max, f_points, Q_p
     # reference time, the end of the longest trim. The covariance is block-diagonal: correlations
     # between subbands are not estimated.
     reference_hours = shift_marginals_to_reference(marginals)
-    print(f"Marginal amplitudes and phases are at t = {reference_hours:.3f} h after the record start (the longest subband trim).\n", flush=True)
+    print(f"Marginal amplitudes and phases are at t = {reference_hours:.3f} h after the record start (the front trim).\n", flush=True)
     marginal = append_marginals(marginals)
     marginal_signals = jnp.stack((jnp.asarray(marginal["fs"]), jnp.asarray(marginal["Qs"])), axis=-1).reshape(-1, 2)
     # Marginal amplitudes and phases: the appended (f, Q) from all colonies are held fixed and the
-    # amplitudes and phases are refitted jointly, by one linear solve, on the full-band data. The data
-    # are the full-band filtered record from the reference time on (the latest colony start, so
-    # nothing is extrapolated before any colony's data), downsampled like a colony (get_decimation).
-    # The full-band filter still passes a lot past f_min and f_max (its gain is 0.9 at the band edges
-    # and falls slowly beyond them), where no colony reports signals, so data and basis are both
-    # restricted to [f_min, f_max] by the same FFT band mask before the fit (get_linear_fit). The
-    # fitted model is then exactly the projection of those data, and its amplitudes and phases
-    # include the full-band filter: divided by its complex gain G they describe the unfiltered signals
-    # at the reference time (the CSV values). The colonies' own (filter-corrected, shifted) amplitudes
-    # and phases are kept alongside for comparison. f, Q, their uncertainties and the covariance stay
-    # the colonies' own (block-diagonal; correlations between subbands are not estimated).
+    # amplitudes and phases are refitted jointly, by one linear solve, on the record seen through the
+    # colonies' own filters, summed (get_filter_bank), from the common front trim on. Its model is exact,
+    # as in every colony: the colonies' signals, plus the outer colonies' padding signals past f_min and
+    # f_max, plus every colony filter's start-up and end transients. Nothing is masked or windowed, and
+    # the bank passes nothing beyond the outer colonies' fit bands that their padding signals do not
+    # cover. The fitted amplitudes and phases include the bank's gain: divided by its complex gain
+    # (the sum of the colonies' gains) they describe the unfiltered signals at the reference time (the
+    # CSV values). The colonies' own (filter-corrected, shifted) amplitudes and phases are kept
+    # alongside for comparison. f, Q, their uncertainties and the covariance stay the colonies' own
+    # (block-diagonal; correlations between subbands are not estimated).
     colony_amplitudes, colony_phases = marginal["amplitudes"].copy(), marginal["phases"].copy()
-    window = (t + full_start_hours * 3600.0) >= reference_hours * 3600.0 - 0.5 / sampling_rate
-    full_fit_max = get_fit_band(full_filter_min, full_filter_max, sampling_rate, filter_order, fit_edge_gain)[1]
-    full_decimation = get_decimation(sampling_rate, full_filter_min, full_filter_max, full_fit_max, filter_order)[0] if downsample else 1
-    t_marginal = (t[window] - t[window][0])[::full_decimation]
-    d_marginal = d[window][::full_decimation]
+    t_marginal, d_marginal, bank_bands, bank_transients = get_filter_bank(t_raw, d_raw, band_edges, sampling_rate, filter_order, core_gain, fit_edge_gain, trim_seconds, downsample)
     # Nuisance terms: the outer colonies' padding signals past f_min or f_max. Their lines' tails reach
     # inside the band; fitted alongside, not reported.
     padding_fs = np.concatenate([np.asarray(colony_marginal.get("padding_fs", []), dtype=float) for colony_marginal in marginals])
     padding_Qs = np.concatenate([np.asarray(colony_marginal.get("padding_Qs", []), dtype=float) for colony_marginal in marginals])
     outside = (padding_fs < f_min) | (padding_fs > f_max)
     n_marginal = len(marginal["fs"])
-    # The full-band filter's transients on this grid are fitted alongside, like the padding signals.
-    marginal_transients = get_filter_transients(t_marginal, full_filter_min, full_filter_max, sampling_rate, filter_order)
-    model, d_marginal, fitted_amplitudes, fitted_phases = get_linear_fit(
-        t_marginal, d_marginal, np.concatenate((marginal["fs"], padding_fs[outside])), np.concatenate((marginal["Qs"], padding_Qs[outside])), band=(f_min, f_max),
-        extra_basis=np.asarray(marginal_transients.basis).T)
+    model, fitted_amplitudes, fitted_phases = get_linear_fit(
+        t_marginal, d_marginal, np.concatenate((marginal["fs"], padding_fs[outside])), np.concatenate((marginal["Qs"], padding_Qs[outside])),
+        extra_basis=bank_transients.T)
     fitted_amplitudes, fitted_phases = fitted_amplitudes[:n_marginal], fitted_phases[:n_marginal]
-    full_gain = get_filter_gain(marginal["fs"], marginal["Qs"], full_filter_min, full_filter_max, sampling_rate, filter_order)
+    full_gain = get_filter_bank_gain(marginal["fs"], marginal["Qs"], bank_bands, sampling_rate, filter_order)
     marginal["amplitudes"] = fitted_amplitudes / np.abs(full_gain)
     marginal["phases"] = np.angle(np.exp(1j * (fitted_phases - np.angle(full_gain))))
     residual_fraction = float(np.sqrt(np.mean((d_marginal - model) ** 2) / np.mean(d_marginal ** 2)))
-    print(f"Marginal amplitudes and phases refitted jointly on the full-band data from {reference_hours:.2f} h "
-          f"({len(t_marginal)} samples, downsampled by {full_decimation}; data and model restricted to {1000 * f_min:.3f}-{1000 * f_max:.3f} mHz; "
-          f"{int(outside.sum())} padding signals past the band edges and {get_transient_count(marginal_transients)} filter-transient functions fitted as nuisance terms); "
+    print(f"Marginal amplitudes and phases refitted jointly on the record through the colonies' summed filters, from {reference_hours:.2f} h "
+          f"({len(t_marginal)} samples; no masking or windowing; "
+          f"{int(outside.sum())} padding signals past the band edges and {bank_transients.shape[1]} filter-transient functions ({len(bank_bands)} filters) fitted as nuisance terms); "
           f"residual rms {100 * residual_fraction:.2f}% of the data rms.\n", flush=True)
 
     save_signal_diagnostics(path / "marginal_result", marginal["fs"], marginal["Qs"], marginal["fs_unc"], marginal["Qs_unc"], marginal["amplitudes"], marginal["phases"], marginal["vif"], extra_columns={"Subband": marginal["subband"], "Reference Time (h)": np.full(len(marginal["fs"]), reference_hours), "Filter Gain": np.abs(full_gain), "Colony Amplitude": colony_amplitudes, "Colony Phase (rad)": colony_phases})
