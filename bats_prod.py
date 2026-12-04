@@ -1,5 +1,33 @@
+import os
+import re
+import sys
+import pickle
+import threading
+import traceback
+import subprocess
 from dataclasses import dataclass, replace
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+import jax
+
+
+def get_cache_dir():
+    configured = os.environ.get("BAT_SIGNAL_CACHE")
+    if configured:
+        return None if configured.lower() == "none" else configured
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+    else:
+        base = os.environ.get("XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache"))
+    return os.path.join(base, "bat-signal", "jax")
+
+
+jax.config.update("jax_enable_x64", True)
+_cache_dir = get_cache_dir()
+if _cache_dir is not None:
+    jax.config.update("jax_compilation_cache_dir", _cache_dir)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
 
 
 @dataclass
@@ -153,8 +181,21 @@ def get_effective_samples(t, subband_filter, transients):
 
 
 def get_subband_task(t, d, fs, domain, subband_hyper):
+    subband_filter = get_subband_filter(domain, fs, subband_hyper.filter_order)
+    factor = get_decimation(domain, fs)
+    t_subband, d_subband = filter_data(t, d, subband_filter, factor)
+    subband_transients = get_transients(t_subband, subband_filter)
+    N = get_effective_samples(t_subband, subband_filter, subband_transients)
 
-    return subband_task
+    return subband_task(
+        t=t_subband,
+        d=d_subband,
+        N=N,
+        domain=domain,
+        subband_filter=subband_filter,
+        transients=subband_transients,
+        subband_hyper=subband_hyper,
+    )
 
 
 def get_log_prob(t, d, N, signals, transients):
@@ -178,8 +219,7 @@ def get_bretthorst_evidence(t, d, N, signals, transients, domain, max_condition)
 
 
 def sort_signals(signals):
-
-    return signals
+    return signals[np.argsort(signals[:, 0])]
 
 
 def grid_search(subband_task, signals):
@@ -253,14 +293,159 @@ def process_subband(subband_task):
     return get_subband_result(subband_task, best_checkpoint, checkpoints, draws, amplitude_draws)
 
 
-def get_executor(n_tasks, cores, chains):
-
-    return executor
-
-
 def combine_subband_results(subband_tasks, subband_results, t0):
 
     return results
+
+
+def get_available_cpus():
+    if hasattr(os, "sched_getaffinity"):
+        return sorted(os.sched_getaffinity(0))
+    return list(range(os.cpu_count() or 1))
+
+
+def get_worker_cpus():
+    return len(get_available_cpus())
+
+
+def get_cpu_slices(n_workers, cpus):
+    if len(cpus) >= n_workers:
+        return [list(map(int, part)) for part in np.array_split(cpus, n_workers)]
+    return [[cpus[i % len(cpus)]] for i in range(n_workers)]
+
+
+def pin_cpus(cpu_slice):
+    if hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, cpu_slice)
+        return
+    try:
+        import psutil
+        psutil.Process().cpu_affinity(cpu_slice)
+    except Exception:
+        pass
+
+
+def send_object(stream, obj):
+    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    stream.write(len(data).to_bytes(8, "little"))
+    stream.write(data)
+    stream.flush()
+
+
+def receive_object(stream):
+    header = stream.read(8)
+    if len(header) < 8:
+        raise EOFError
+    size = int.from_bytes(header, "little")
+    data = stream.read(size)
+    if len(data) < size:
+        raise EOFError
+    return pickle.loads(data)
+
+
+def get_module_name():
+    if __name__ != "__main__":
+        return __name__
+    return os.path.splitext(os.path.basename(os.path.abspath(__file__)))[0]
+
+
+def get_worker_environment(cpu_slice, chains):
+    environment = os.environ.copy()
+    n_cpus = len(cpu_slice)
+
+    existing = re.sub(r"--xla_force_host_platform_device_count=\S+", "", environment.get("XLA_FLAGS", "")).split()
+    flags = [f"--xla_force_host_platform_device_count={max(chains, n_cpus)}"]
+    if n_cpus == 1:
+        flags += ["--xla_cpu_multi_thread_eigen=false", "intra_op_parallelism_threads=1"]
+    environment["XLA_FLAGS"] = " ".join(flags + existing)
+
+    for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        environment[variable] = str(n_cpus)
+
+    paths = [os.path.dirname(os.path.abspath(__file__))] + [path for path in sys.path if path]
+    environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
+    return environment
+
+
+def start_worker(cpu_slice, chains):
+    code = f"import {get_module_name()} as module; module.worker_main({list(cpu_slice)!r})"
+    return subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env=get_worker_environment(cpu_slice, chains),
+    )
+
+
+def worker_main(cpu_slice):
+    pin_cpus(cpu_slice)
+    sys.modules.setdefault("__main__", sys.modules[__name__])
+
+    result_stream = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    task_stream = sys.stdin.buffer
+
+    while True:
+        try:
+            task = receive_object(task_stream)
+        except EOFError:
+            break
+        try:
+            send_object(result_stream, ("ok", process_subband(task)))
+        except Exception:
+            send_object(result_stream, ("error", traceback.format_exc()))
+
+
+def run_subband_tasks(subband_tasks, cores, chains):
+    if __name__ == "__main__":
+        sys.modules.setdefault(get_module_name(), sys.modules[__name__])
+
+    cpus = get_available_cpus()
+    if cores is None:
+        cores = max(1, len(cpus) - 2)
+    cpus = cpus[:max(1, min(cores, len(cpus)))]
+    n_workers = max(1, min(len(subband_tasks), len(cpus)))
+
+    subband_results = [None] * len(subband_tasks)
+    pending = list(range(len(subband_tasks)))
+    lock = threading.Lock()
+
+    def drive(cpu_slice):
+        worker = start_worker(cpu_slice, chains)
+        try:
+            while True:
+                with lock:
+                    if not pending:
+                        break
+                    index = pending.pop(0)
+                send_object(worker.stdin, subband_tasks[index])
+                status, payload = receive_object(worker.stdout)
+                if status == "error":
+                    with lock:
+                        pending.clear()
+                    raise RuntimeError(f"subband {index} failed in its worker:\n{payload}")
+                subband_results[index] = payload
+        finally:
+            worker.stdin.close()
+            worker.wait()
+
+    with ThreadPoolExecutor(max_workers=n_workers) as executor:
+        list(executor.map(drive, get_cpu_slices(n_workers, cpus)))
+
+    return subband_results
+
+
+def run_threads(function, items):
+    devices = jax.local_devices()
+    n_slots = max(1, min(len(items), len(devices), get_worker_cpus()))
+
+    def run(indexed_item):
+        index, item = indexed_item
+        return function(item, devices[index % n_slots])
+
+    with ThreadPoolExecutor(max_workers=n_slots) as executor:
+        return list(executor.map(run, enumerate(items)))
 
 
 class model():
@@ -272,7 +457,6 @@ class model():
                  Q_min,
                  Q_max,
                  *,
-                 
                  subbands=12,
                  filter_order=8,
                  core_gain=0.99,
@@ -355,10 +539,7 @@ class model():
         ]
 
     def _process(self):
-        with get_executor(len(self.subband_tasks), self.cores, self.chains) as executor:
-            subband_results = list(executor.map(process_subband, self.subband_tasks))
-
-        self.subband_results = subband_results
+        self.subband_results = run_subband_tasks(self.subband_tasks, self.cores, self.chains)
 
     def _postprocess(self):
         results = combine_subband_results(self.subband_tasks, self.subband_results, self.t0)
