@@ -19,7 +19,9 @@ def get_cache_dir():
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
     else:
-        base = os.environ.get("XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache"))
+        base = os.environ.get(
+            "XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache")
+        )
     return os.path.join(base, "bat-signal", "jax")
 
 
@@ -31,7 +33,7 @@ if _cache_dir is not None:
 
 
 @dataclass
-class domain():
+class domain:
     f_fit_min: float
     f_fit_max: float
     f_filter_min: float
@@ -43,7 +45,7 @@ class domain():
 
 
 @dataclass
-class subband_filter():
+class subband_filter:
     sos: np.ndarray
     poles: np.ndarray
     fs: float
@@ -51,7 +53,7 @@ class subband_filter():
 
 
 @dataclass
-class transients():
+class transients:
     z: np.ndarray
     tau: np.ndarray
     basis: np.ndarray
@@ -59,7 +61,7 @@ class transients():
 
 
 @dataclass
-class subband_hyper():
+class subband_hyper:
     filter_order: int
     signal_step: int
     depth: int | None
@@ -78,7 +80,7 @@ class subband_hyper():
 
 
 @dataclass
-class subband_task():
+class subband_task:
     t: np.ndarray
     d: np.ndarray
     N: float
@@ -93,14 +95,14 @@ class subband_task():
 
 
 @dataclass
-class checkpoint():
+class checkpoint:
     signals: np.ndarray
     score: float | None
     refined: bool
 
 
 @dataclass
-class subband_result():
+class subband_result:
     f: np.ndarray
     Q: np.ndarray
     A: np.ndarray
@@ -119,7 +121,7 @@ class subband_result():
 
 
 @dataclass
-class results():
+class results:
     f: np.ndarray
     Q: np.ndarray
     A: np.ndarray
@@ -135,7 +137,21 @@ class results():
     t0: float
 
 
-def get_domains(t, d, fs, f_min, f_max, Q_min, Q_max, subbands, filter_order, core_gain, fit_gain, f_points, Q_points):
+def get_domains(
+    t,
+    d,
+    fs,
+    f_min,
+    f_max,
+    Q_min,
+    Q_max,
+    subbands,
+    filter_order,
+    core_gain,
+    fit_gain,
+    f_points,
+    Q_points,
+):
 
     return domains
 
@@ -161,8 +177,35 @@ def get_subband_filter(domain, fs, filter_order):
 
 
 def get_decimation(domain, fs):
+    """
+    Find safe decimation factor for the provided domain and
+    corresponding sampling rate.
 
-    return factor
+    The required sampling rate pads the Nyquist frequency by 1.25x to
+    keep the fit band inside the Nyquist frequency. The factor is the
+    ratio of the current sampling rate to the required sampling rate,
+    providing an appropriate decimation factor. The factor is rounded
+    down since decimation should be provided in integer amounts and ceil
+    would decimate too much.
+
+    Parameters
+    ----------
+    domain : domain
+        Subband frequency ranges; uses f_fit_max (Hz).
+    fs : float
+        Sampling rate (Hz).
+
+    Returns
+    -------
+    int
+        Decimation factor k (keep every k-th sample), at least 1.
+
+    Notes
+    -----
+    TODO: add reference
+    """
+    fs_required = 2.5 * domain.f_fit_max
+    return max(1, int(np.floor(fs / fs_required)))
 
 
 def filter_data(t, d, subband_filter, factor):
@@ -277,20 +320,26 @@ def get_amplitudes(subband_task, draws, seed):
     return amplitude_draws
 
 
-def get_subband_result(subband_task, best_checkpoint, checkpoints, draws, amplitude_draws):
+def get_subband_result(
+    subband_task, best_checkpoint, checkpoints, draws, amplitude_draws
+):
 
     return subband_result
 
 
 def process_subband(subband_task):
-    greedy_seed, bisect_seed, posterior_seed, amplitude_seed = subband_task.subband_hyper.seed.spawn(4)
+    greedy_seed, bisect_seed, posterior_seed, amplitude_seed = (
+        subband_task.subband_hyper.seed.spawn(4)
+    )
 
     checkpoints = run_greedy(subband_task, greedy_seed)
     best_checkpoint = bisect(subband_task, checkpoints, bisect_seed)
     draws = sample_posterior(subband_task, best_checkpoint.signals, posterior_seed)
     amplitude_draws = get_amplitudes(subband_task, draws, amplitude_seed)
 
-    return get_subband_result(subband_task, best_checkpoint, checkpoints, draws, amplitude_draws)
+    return get_subband_result(
+        subband_task, best_checkpoint, checkpoints, draws, amplitude_draws
+    )
 
 
 def combine_subband_results(subband_tasks, subband_results, t0):
@@ -320,6 +369,7 @@ def pin_cpus(cpu_slice):
         return
     try:
         import psutil
+
         psutil.Process().cpu_affinity(cpu_slice)
     except Exception:
         pass
@@ -353,22 +403,39 @@ def get_worker_environment(cpu_slice, chains):
     environment = os.environ.copy()
     n_cpus = len(cpu_slice)
 
-    existing = re.sub(r"--xla_force_host_platform_device_count=\S+", "", environment.get("XLA_FLAGS", "")).split()
+    existing = re.sub(
+        r"--xla_force_host_platform_device_count=\S+",
+        "",
+        environment.get("XLA_FLAGS", ""),
+    ).split()
     flags = [f"--xla_force_host_platform_device_count={max(chains, n_cpus)}"]
     if n_cpus == 1:
-        flags += ["--xla_cpu_multi_thread_eigen=false", "intra_op_parallelism_threads=1"]
+        flags += [
+            "--xla_cpu_multi_thread_eigen=false",
+            "intra_op_parallelism_threads=1",
+        ]
     environment["XLA_FLAGS"] = " ".join(flags + existing)
 
-    for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    for variable in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
         environment[variable] = str(n_cpus)
 
-    paths = [os.path.dirname(os.path.abspath(__file__))] + [path for path in sys.path if path]
+    paths = [os.path.dirname(os.path.abspath(__file__))] + [
+        path for path in sys.path if path
+    ]
     environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
     return environment
 
 
 def start_worker(cpu_slice, chains):
-    code = f"import {get_module_name()} as module; module.worker_main({list(cpu_slice)!r})"
+    code = (
+        f"import {get_module_name()} as module; module.worker_main({list(cpu_slice)!r})"
+    )
     return subprocess.Popen(
         [sys.executable, "-c", code],
         stdin=subprocess.PIPE,
@@ -404,7 +471,7 @@ def run_subband_tasks(subband_tasks, cores, chains):
     cpus = get_available_cpus()
     if cores is None:
         cores = max(1, len(cpus) - 2)
-    cpus = cpus[:max(1, min(cores, len(cpus)))]
+    cpus = cpus[: max(1, min(cores, len(cpus)))]
     n_workers = max(1, min(len(subband_tasks), len(cpus)))
 
     subband_results = [None] * len(subband_tasks)
@@ -424,7 +491,9 @@ def run_subband_tasks(subband_tasks, cores, chains):
                 if status == "error":
                     with lock:
                         pending.clear()
-                    raise RuntimeError(f"subband {index} failed in its worker:\n{payload}")
+                    raise RuntimeError(
+                        f"subband {index} failed in its worker:\n{payload}"
+                    )
                 subband_results[index] = payload
         finally:
             worker.stdin.close()
@@ -448,35 +517,36 @@ def run_threads(function, items):
         return list(executor.map(run, enumerate(items)))
 
 
-class model():
-    def __init__(self,
-                 t,
-                 d,
-                 f_min,
-                 f_max,
-                 Q_min,
-                 Q_max,
-                 *,
-                 subbands=12,
-                 filter_order=8,
-                 core_gain=0.99,
-                 fit_gain=0.002,
-                 f_points=1000,
-                 Q_points=40,
-                 signal_step=4,
-                 depth=None,
-                 coupling=0.707,
-                 max_block=8,
-                 max_condition=1e4,
-                 block_warmup=10,
-                 final_warmup=50,
-                 draws=1000,
-                 chains=2,
-                 return_draws=False,
-                 logging=False,
-                 cores=None,
-                 seed=None
-                ):
+class BATS:
+    def __init__(
+        self,
+        t,
+        d,
+        f_min,
+        f_max,
+        Q_min,
+        Q_max,
+        *,
+        subbands=12,
+        filter_order=8,
+        core_gain=0.99,
+        fit_gain=0.002,
+        f_points=1000,
+        Q_points=40,
+        signal_step=4,
+        depth=None,
+        coupling=0.707,
+        max_block=8,
+        max_condition=1e4,
+        block_warmup=10,
+        final_warmup=50,
+        draws=1000,
+        chains=2,
+        return_draws=False,
+        logging=False,
+        cores=None,
+        seed=None,
+    ):
         self.t = t
         self.d = d
 
@@ -510,9 +580,21 @@ class model():
         self.t = self.t - self.t0
         self.fs = 1.0 / np.mean(np.diff(self.t))
 
-        domains = get_domains(self.t, self.d, self.fs, self.f_min, self.f_max, self.Q_min, self.Q_max,
-                              self.subbands, self.filter_order, self.core_gain, self.fit_gain,
-                              self.f_points, self.Q_points)
+        domains = get_domains(
+            self.t,
+            self.d,
+            self.fs,
+            self.f_min,
+            self.f_max,
+            self.Q_min,
+            self.Q_max,
+            self.subbands,
+            self.filter_order,
+            self.core_gain,
+            self.fit_gain,
+            self.f_points,
+            self.Q_points,
+        )
         seeds = np.random.SeedSequence(self.seed).spawn(len(domains))
 
         hyper = subband_hyper(
@@ -534,15 +616,25 @@ class model():
         )
 
         self.subband_tasks = [
-            get_subband_task(self.t, self.d, self.fs, subband_domain, replace(hyper, seed=subband_seed))
+            get_subband_task(
+                self.t,
+                self.d,
+                self.fs,
+                subband_domain,
+                replace(hyper, seed=subband_seed),
+            )
             for subband_domain, subband_seed in zip(domains, seeds)
         ]
 
     def _process(self):
-        self.subband_results = run_subband_tasks(self.subband_tasks, self.cores, self.chains)
+        self.subband_results = run_subband_tasks(
+            self.subband_tasks, self.cores, self.chains
+        )
 
     def _postprocess(self):
-        results = combine_subband_results(self.subband_tasks, self.subband_results, self.t0)
+        results = combine_subband_results(
+            self.subband_tasks, self.subband_results, self.t0
+        )
 
         self.results = results
 

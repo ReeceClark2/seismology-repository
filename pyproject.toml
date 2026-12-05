@@ -1,0 +1,8 @@
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "W", "F"]
+
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 72
